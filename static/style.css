@@ -17,6 +17,8 @@
     --orange: #e8642c;
     --orange-bright: #ff7a3d;
     --orange-dim: #9c451f;
+    --amber: #d9a441;
+    --red: #c1462c;
     --text: #e9e2d2;
     --text-muted: #8f8676;
     --border: #37312a;
@@ -47,8 +49,6 @@ body {
         linear-gradient(180deg, #16130f 0%, #141210 60%, #100e0b 100%);
 }
 
-/* decorative gradient circles removed for the typewriter direction —
-   kept as no-op so nothing breaks if referenced elsewhere */
 .gradient-circle {
     display: none;
 }
@@ -74,8 +74,8 @@ body {
     background: var(--panel);
     color: var(--orange-bright);
     font-weight: 600;
-    font-size: 0.82rem;
-    letter-spacing: 0.14em;
+    font-size: 0.8rem;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
     margin-bottom: 24px;
 }
@@ -99,7 +99,7 @@ body {
 }
 
 .hero-section p {
-    max-width: 680px;
+    max-width: 720px;
     margin: 0 auto;
     color: var(--text-muted);
     font-size: 1rem;
@@ -107,7 +107,9 @@ body {
 }
 
 .planner-card,
-.result-section {
+.workflow-section,
+.result-section,
+.approval-section {
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 4px;
@@ -115,13 +117,27 @@ body {
     position: relative;
 }
 
-.planner-card {
+.planner-card,
+.workflow-section,
+.result-section,
+.approval-section {
     padding: 30px;
+}
+
+.planner-card,
+.result-section {
     border-top: 3px solid var(--orange);
 }
 
+.workflow-section,
+.approval-section,
+.result-section {
+    margin-top: 26px;
+}
+
 .card-header,
-.result-header {
+.result-header,
+.workflow-header {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
@@ -132,17 +148,20 @@ body {
 }
 
 .card-header h2,
-.result-header h2 {
+.result-header h2,
+.workflow-header h2,
+.approval-content h2 {
     font-family: 'Special Elite', monospace;
     font-weight: 400;
     font-size: 1.3rem;
     letter-spacing: 0.01em;
-    margin-bottom: 8px;
     color: var(--text);
+    margin-bottom: 8px;
 }
 
 .card-header p,
-.result-header p {
+.result-header p,
+.approval-content p {
     color: var(--text-muted);
     line-height: 1.5;
     font-size: 0.9rem;
@@ -231,9 +250,12 @@ textarea::placeholder {
     transform: translateY(1px);
 }
 
-#sendBtn:disabled {
+#sendBtn:disabled,
+.approve-btn:disabled,
+.revise-btn:disabled {
     opacity: 0.55;
     cursor: not-allowed;
+    transform: none;
 }
 
 .quick-prompts {
@@ -266,13 +288,73 @@ textarea::placeholder {
     color: var(--orange-bright);
 }
 
-.result-section {
-    margin-top: 26px;
-    padding: 30px;
-    border-top: 3px solid var(--orange);
+/* --- Workflow / supervisor section --- */
+
+.workflow-section {
+    border-top: 3px solid var(--amber);
 }
 
-/* perforated ticket-tear signature along the top of the dispatch */
+.eyebrow {
+    display: inline-block;
+    margin-bottom: 7px;
+    color: var(--orange-bright);
+    font-size: 0.72rem;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+}
+
+.guardrail-badge {
+    border: 1px solid var(--border-bright);
+    background: var(--panel-raised);
+    color: var(--orange-bright);
+    padding: 8px 13px;
+    border-radius: 2px;
+    font-size: 0.74rem;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.guardrail-badge.blocked {
+    border-color: rgba(193, 70, 44, 0.55);
+    background: rgba(193, 70, 44, 0.12);
+    color: #ff9a7c;
+}
+
+.supervisor-reasoning {
+    color: var(--text-muted);
+    line-height: 1.7;
+    margin-bottom: 18px;
+    font-size: 0.92rem;
+    border-left: 2px solid var(--border);
+    padding-left: 14px;
+}
+
+.agent-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.agent-chip {
+    padding: 9px 14px;
+    border-radius: 2px;
+    border: 1px solid var(--border);
+    background: var(--panel-raised);
+    color: var(--text);
+    font-size: 0.84rem;
+    font-weight: 700;
+}
+
+.agent-chip::before {
+    content: '# ';
+    color: var(--orange-dim);
+}
+
+/* --- Result section --- */
+
 .result-section::before {
     content: '';
     position: absolute;
@@ -384,7 +466,7 @@ textarea::placeholder {
 .result-box h2 {
     font-size: 1.25rem;
     border-left: 4px solid var(--orange-dim);
-    padding-left: 12px;
+    padding: 10px 0 10px 12px;
 }
 
 .result-box h3 {
@@ -441,6 +523,76 @@ textarea::placeholder {
     font-family: 'JetBrains Mono', monospace;
 }
 
+/* --- Approval / human-in-the-loop section --- */
+
+.approval-section {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 20px;
+    border-top: 3px solid var(--amber);
+    background: var(--panel);
+}
+
+.approval-icon {
+    display: grid;
+    place-items: center;
+    width: 50px;
+    height: 50px;
+    border-radius: 2px;
+    background: var(--panel-raised);
+    border: 1px solid var(--border-bright);
+    font-size: 1.35rem;
+}
+
+.feedback-input {
+    min-height: 100px;
+    margin-top: 18px;
+    border-radius: 3px;
+}
+
+.approval-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 16px;
+}
+
+.approve-btn,
+.revise-btn {
+    border-radius: 2px;
+    padding: 11px 18px;
+    font-family: 'JetBrains Mono', monospace;
+    font-weight: 800;
+    font-size: 0.85rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: 0.18s ease;
+}
+
+.approve-btn {
+    border: 1px solid var(--orange);
+    background: var(--orange);
+    color: #17110a;
+}
+
+.approve-btn:hover {
+    background: var(--orange-bright);
+    border-color: var(--orange-bright);
+    box-shadow: 0 10px 24px rgba(232, 100, 44, 0.28);
+}
+
+.revise-btn {
+    border: 1px solid var(--amber);
+    background: transparent;
+    color: var(--amber);
+}
+
+.revise-btn:hover {
+    background: var(--amber);
+    color: #17110a;
+}
+
 .error-box {
     margin-top: 22px;
     padding: 16px 20px;
@@ -469,7 +621,7 @@ textarea::placeholder {
 }
 
 .hidden {
-    display: none;
+    display: none !important;
 }
 
 footer {
@@ -516,6 +668,8 @@ footer::after {
     body { background: #ffffff; }
 
     .planner-card,
+    .workflow-section,
+    .approval-section,
     .hero-section,
     footer,
     .result-actions,
@@ -536,13 +690,16 @@ footer::after {
     .app-container { padding-top: 32px; }
 
     .planner-card,
-    .result-section {
+    .workflow-section,
+    .result-section,
+    .approval-section {
         padding: 20px;
         border-radius: 3px;
     }
 
     .card-header,
-    .result-header {
+    .result-header,
+    .workflow-header {
         flex-direction: column;
     }
 
@@ -552,10 +709,15 @@ footer::after {
 
     .hero-section p { font-size: 0.95rem; }
 
-    .result-actions { width: 100%; }
+    .result-actions,
+    .approval-actions { width: 100%; }
 
     .copy-btn,
-    .download-btn { flex: 1; }
+    .download-btn,
+    .approve-btn,
+    .revise-btn { flex: 1; }
 
     .pdf-content { padding: 20px; }
+
+    .approval-section { grid-template-columns: 1fr; }
 }
