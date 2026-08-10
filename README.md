@@ -1,5 +1,7 @@
 # Waypoint AI
 
+![Waypoint AI](ss/waypointai.png)
+
 Waypoint AI is a LangGraph-powered multi-agent travel planning assistant with a FastAPI web UI. It coordinates a supervisor agent, input guardrails, flight/hotel/weather/budget specialist agents, and a human-in-the-loop approval step before producing a final polished itinerary.
 
 ## Project Overview
