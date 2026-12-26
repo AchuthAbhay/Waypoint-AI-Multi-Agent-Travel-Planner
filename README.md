@@ -88,6 +88,7 @@ GROQ_API_KEY=your_groq_api_key
 TAVILY_API_KEY=your_tavily_api_key
 AVIATION_STACK_API_KEY=your_aviationstack_key
 OPENWEATHER_API_KEY=your_openweather_key
+DUFFEL_API_KEY=your_duffel_access_token
 DATABASE_URL=postgresql://user:password@host:port/dbname
 ```
 
@@ -97,6 +98,7 @@ Notes:
 - `TAVILY_API_KEY` is required for Tavily-based destination research.
 - `AVIATION_STACK_API_KEY` is needed for AviationStack MCP route/listing calls.
 - `OPENWEATHER_API_KEY` is needed for weather lookup through the local MCP weather service.
+- `DUFFEL_API_KEY` is optional. With it, flight prices, times and stops come from Duffel's airline offers; without it (or if a search fails) the app falls back to fares found by web search. A test-mode token returns test data, which the plan labels as not real.
 - `DATABASE_URL` is used for LangGraph checkpoint persistence if PostgreSQL-backed memory is enabled.
 
 ## Local Setup

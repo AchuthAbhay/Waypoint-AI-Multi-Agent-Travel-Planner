@@ -62,6 +62,7 @@ def get_database_url():
 
 # Same lookup as mcp_client: GROQ_API_KEY, or the first GROQ_API_KEY_<n>.
 from mcp_client import GROQ_API_KEY
+from duffel_client import duffel_token, search_round_trip
 
 if not GROQ_API_KEY:
     raise ValueError(
@@ -137,6 +138,8 @@ class TravelState(TypedDict, total=False):
     # Computed flight times + airline routing, and draft lines that break them.
     route_facts: dict[str, Any]
     flight_issues: list[str]
+    # True when the quoted fares are Duffel test-mode data, not real prices.
+    test_fares: bool
     approval_request: str
     approved: bool
     human_feedback: str
@@ -258,7 +261,9 @@ def _empty_constraints() -> dict[str, Any]:
         "origin": "",
         "home_currency": "",
         "destination_currency": "",
+        "start_date": "",
         "duration": "",
+        "travellers": 1,
         "budget": "",
         "travel_style": "",
         "special_preferences": [],
@@ -354,7 +359,9 @@ Return strict JSON only using this schema:
     "origin": "",
     "home_currency": "",
     "destination_currency": "",
+    "start_date": "",
     "duration": "",
+    "travellers": 1,
     "budget": "",
     "travel_style": "",
     "special_preferences": []
@@ -383,6 +390,9 @@ Constraint rules:
 - home_currency: ISO 4217 code of the traveller's home currency (from the
   origin, or the currency the budget is written in), for example "INR".
 - destination_currency: ISO 4217 code used at the destination, e.g. "JPY".
+- start_date: departure date as YYYY-MM-DD, always in the future. If only a
+  month is given, use its 10th. "" if the user gave no date or month.
+- travellers: number of people travelling, 1 if not stated.
 
 User request:
 {query}
@@ -700,6 +710,10 @@ def _nonstop_span(route: dict[str, Any]) -> tuple[float, float] | None:
 
 def _airline_routing(route: dict[str, Any], hubs: list[str]) -> dict[str, Any]:
     """Can a hub carrier fly this route nonstop, or must it connect at its hub?"""
+    # A nonstop flight actually on sale beats the hub table.
+    for label, rx, label_hubs in _HUB_AIRLINES:
+        if label_hubs is hubs and any(rx.search(n) for n in route.get("nonstop_airlines", [])):
+            return {"nonstop": True}
     origin, dest = route["origin"], route["dest"]
     if any(_serves(origin, h) or _serves(dest, h) for h in hubs):
         return {"nonstop": True}
@@ -787,6 +801,180 @@ Never estimate or invent a fare or a flight time.
 """
 
 
+# =========================
+# Live fares (Duffel)
+# =========================
+# City codes search every airport of a city at once (Haneda and Narita).
+_CITY_CODES = {
+    "tokyo": "TYO", "osaka": "OSA", "seoul": "SEL", "beijing": "BJS",
+    "shanghai": "SHA", "london": "LON", "paris": "PAR", "rome": "ROM",
+    "milan": "MIL", "stockholm": "STO", "new york": "NYC", "new york city": "NYC",
+    "chicago": "CHI", "washington": "WAS", "toronto": "YTO", "montreal": "YMQ",
+    "jakarta": "JKT", "sao paulo": "SAO", "rio de janeiro": "RIO",
+    "buenos aires": "BUE",
+}
+# Used when the traveller gave no dates or trip length.
+_DEFAULT_LEAD_DAYS = 30
+_DEFAULT_TRIP_DAYS = 7
+# Airlines publish schedules a little under a year ahead.
+_MAX_LEAD_DAYS = 330
+_MAX_ADULTS = 9
+
+TEST_FARE_NOTICE = (
+    "> **Test data:** the flight prices below come from Duffel's test mode. "
+    "They are not real fares."
+)
+
+
+def _search_code(endpoint: dict[str, Any]) -> str:
+    city_code = _CITY_CODES.get(endpoint["place"].strip().lower())
+    return city_code or (endpoint["iata"][0] if endpoint["iata"] else "")
+
+
+def _trip_dates(state: TravelState) -> tuple[datetime.date, datetime.date, bool]:
+    """(departure, return, whether the departure date had to be assumed)."""
+    today = datetime.date.today()
+    assumed = False
+    try:
+        depart = datetime.date.fromisoformat(_constraint(state, "start_date"))
+    except ValueError:
+        depart = None
+    if depart and depart <= today:
+        # The model sometimes picks the wrong year ("in March" -> last March).
+        # Adding days instead of replacing the year keeps 29 February valid.
+        depart += datetime.timedelta(days=365 * ((today - depart).days // 365 + 1))
+    if depart is None or not today < depart <= today + datetime.timedelta(days=_MAX_LEAD_DAYS):
+        depart = today + datetime.timedelta(days=_DEFAULT_LEAD_DAYS)
+        assumed = True
+
+    match = re.search(r"(\d+)\s*-?\s*(night|day|week)?", _constraint(state, "duration").lower())
+    number, unit = (int(match.group(1)), match.group(2)) if match else (_DEFAULT_TRIP_DAYS, "day")
+    if unit == "night":
+        nights = number
+    else:
+        # A 5-day trip flies home on day 5, four nights later.
+        nights = number * (7 if unit == "week" else 1) - 1
+    return depart, depart + datetime.timedelta(days=min(max(nights, 1), 90)), assumed
+
+
+def _adults(state: TravelState) -> int:
+    match = re.search(r"\d+", _constraint(state, "travellers"))
+    return min(max(int(match.group()), 1), _MAX_ADULTS) if match else 1
+
+
+def _is_nonstop(offer: dict[str, Any]) -> bool:
+    return all(leg["stops"] == 0 for leg in offer["slices"])
+
+
+def _travel_minutes(offer: dict[str, Any]) -> int:
+    return sum(leg["minutes"] or 10_000 for leg in offer["slices"])
+
+
+def _pick_offers(offers: list[dict[str, Any]], wishes: str, limit: int = 4) -> list[dict[str, Any]]:
+    """
+    A useful spread from offers sorted by price: the cheapest, the cheapest
+    nonstop, any airline the traveller named, then other airlines by price.
+    """
+    wishes = wishes.lower()
+    picked = offers[:1] + [o for o in offers if _is_nonstop(o)][:1]
+    seen = {o["airline"] for o in picked}
+    others = [o for o in offers if o["airline"] not in seen]
+    others.sort(key=lambda o: o["airline"].lower() not in wishes)  # stable: price order kept
+    for offer in others:
+        if offer["airline"] not in seen:
+            seen.add(offer["airline"])
+            picked.append(offer)
+    unique = list({id(o): o for o in picked}.values())[:limit]
+    return sorted(unique, key=lambda o: o["amount"])
+
+
+def _describe_leg(label: str, leg: dict[str, Any]) -> str:
+    if leg["stops"] == 0:
+        routing = "nonstop"
+    else:
+        routing = f"{leg['stops']} stop" + ("s" if leg["stops"] > 1 else "")
+        if leg["via"]:
+            routing += " via " + ", ".join(_city_label(code) for code in leg["via"])
+    time = ""
+    if leg["minutes"]:
+        time = f", {leg['minutes'] // 60} h {leg['minutes'] % 60} min in total"
+    return (
+        f"{label} {_city_label(leg['from'])} {leg['departs']:%d %b %H:%M} -> "
+        f"{_city_label(leg['to'])} {leg['arrives']:%d %b %H:%M}, {routing}{time}"
+    )
+
+
+def _live_fares(state: TravelState, route: dict[str, Any]) -> dict[str, Any] | None:
+    """Real offers for the trip as ready-made flight notes, or None."""
+    origin, dest = _search_code(route["origin"]), _search_code(route["dest"])
+    if not duffel_token() or not origin or not dest or origin == dest:
+        return None
+
+    depart, back, assumed = _trip_dates(state)
+    adults = _adults(state)
+    found = search_round_trip(origin, dest, depart, back, adults)
+    if not found["offers"]:
+        return None
+
+    # Show every price in the traveller's currency, so offers can be compared.
+    home = _valid_currency(_constraint(state, "home_currency"))
+    # Test mode adds a made-up airline that always wins on price.
+    offers = [o for o in found["offers"] if o["airline"] != "Duffel Airways"] or found["offers"]
+    rates: dict[str, float | None] = {}
+    for currency in {o["currency"] for o in offers}:
+        rates[currency] = 1.0 if currency == home else None
+        if home and currency != home:
+            try:
+                rate = _exchange_rate(currency, home)
+                rates[currency] = rate[0] if rate else None
+            except Exception as exc:
+                print(f"FARE CONVERSION ERROR: {type(exc).__name__}: {exc}", flush=True)
+    if all(rates.values()):
+        # Many offers share a price: the quicker one comes first.
+        offers.sort(key=lambda o: (round(o["amount"] * rates[o["currency"]]), _travel_minutes(o)))
+
+    def price(offer: dict[str, Any], share: int = 1) -> str:
+        native = f"{offer['currency']} {offer['amount'] / share:,.0f}"
+        rate = rates[offer["currency"]]
+        if offer["currency"] == home or not rate:
+            return native
+        return f"{home} {offer['amount'] / share * rate:,.0f} (converted from {native})"
+
+    people = "1 adult" if adults == 1 else f"{adults} adults"
+    wishes = f"{state['user_query']} {state.get('human_feedback', '')}"
+    lines = []
+    chosen = _pick_offers(offers, wishes)
+    for number, offer in enumerate(chosen, 1):
+        each = f", which is {price(offer, adults)} each" if adults > 1 else ""
+        out, home_leg = offer["slices"][0], offer["slices"][-1]
+        operators = {n for leg in offer["slices"] for n in leg["operated_by"]} - {offer["airline"]}
+        lines.append(
+            f"{number}. {offer['airline']}: {price(offer)} round trip for {people}{each}. "
+            f"{_describe_leg('Out:', out)}. {_describe_leg('Back:', home_leg)}."
+            + (f" Operated by {', '.join(sorted(operators))}." if operators else "")
+        )
+
+    kind = "Live airline fares" if found["live"] else "TEST DATA, not real fares"
+    notes = [
+        f"{kind} (source: Duffel, searched {_today()}), economy round trip:",
+        f"Trip dates: {depart:%A %d %B %Y} to {back:%A %d %B %Y} "
+        f"({(back - depart).days} hotel nights)."
+        + (" The traveller gave no usable start date, so these dates are assumed." if assumed else ""),
+    ]
+    if route["origin"]["country"]:
+        notes.append(
+            f"Only a country was given to depart from, so {_city_label(origin)} is assumed."
+        )
+    notes += lines
+    notes.append("Prices change quickly: check the price again before booking.")
+    return {
+        "text": "\n".join(notes),
+        "test": not found["live"],
+        "start": depart.isoformat(),
+        "nonstop_airlines": [o["airline"] for o in offers if _is_nonstop(o)],
+    }
+
+
 def flight_agent(state: TravelState):
     query = state["user_query"]
     origin = _constraint(state, "origin")
@@ -801,6 +989,26 @@ def flight_agent(state: TravelState):
             ),
             "flight_sources": "",
             "messages": [AIMessage(content="Flight agent: no destination given.")],
+            "llm_calls": extra_calls,
+        }
+
+    # Real offers need no LLM: the notes are written from the data, so prices,
+    # times and stops cannot be invented. Otherwise fall back to web search.
+    route = _route_facts(origin, arrival_city, "")
+    live = None
+    try:
+        live = _live_fares(state, route)
+    except Exception as exc:
+        print(f"DUFFEL ERROR: {type(exc).__name__}: {exc}", flush=True)
+    if live:
+        route["trip_start"] = live["start"]
+        route["nonstop_airlines"] = sorted(set(live["nonstop_airlines"]))
+        return {
+            "flight_results": live["text"],
+            "flight_sources": "",
+            "route_facts": route,
+            "test_fares": live["test"],
+            "messages": [AIMessage(content="Live fares found.")],
             "llm_calls": extra_calls,
         }
 
@@ -846,6 +1054,7 @@ def flight_agent(state: TravelState):
         "flight_results": flight_data,
         "flight_sources": fare_results,
         "route_facts": route,
+        "test_fares": False,
         "messages": [AIMessage(content="Flight research completed.")],
         "llm_calls": extra_calls,
     }
@@ -1000,16 +1209,24 @@ def _valid_currency(code: str) -> str:
     return code if len(code) == 3 and pycountry.currencies.get(alpha_3=code) else ""
 
 
+def _exchange_rate(base: str, target: str) -> tuple[float, str] | None:
+    """(rate, last update) for 1 unit of base in target, or None."""
+    response = requests.get(f"https://open.er-api.com/v6/latest/{base}", timeout=10)
+    response.raise_for_status()
+    data = response.json()
+    rate = (data.get("rates") or {}).get(target)
+    if data.get("result") != "success" or not rate:
+        return None
+    return rate, str(data.get("time_last_update_utc", ""))[:16]
+
+
 def _exchange_rate_line(home: str, dest: str) -> str:
     if not home or not dest or home == dest:
         return ""
-    response = requests.get(f"https://open.er-api.com/v6/latest/{home}", timeout=10)
-    response.raise_for_status()
-    data = response.json()
-    rate = (data.get("rates") or {}).get(dest)
-    if data.get("result") != "success" or not rate:
+    found = _exchange_rate(home, dest)
+    if not found:
         return ""
-    updated = str(data.get("time_last_update_utc", ""))[:16]
+    rate, updated = found
     return (
         f"Exchange rate ({updated}, source: open.er-api.com): "
         f"1 {home} = {rate:.4f} {dest}; 1 {dest} = {1 / rate:.2f} {home}."
@@ -1113,6 +1330,48 @@ Be concise: one compact table plus short bullet points, under 300 words.
 # =========================
 # Itinerary Agent - original behavior extended with selected results
 # =========================
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+_WEEKDAY = r"(?:mon|tue(?:s)?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?"
+# "10 Mar (Fri)", "Feb 10, Friday" and "Fri, 10 March".
+_DATE = rf"(?:\d{{1,2}}\s+{_MONTH}|{_MONTH}\s+\d{{1,2}})\b(?:,?\s+\d{{4}})?"
+_DATED_WEEKDAY = re.compile(
+    rf"(?P<d1>{_DATE})(?P<s1>\s*[(,]\s*)(?P<w1>{_WEEKDAY})\b"
+    rf"|\b(?P<w2>{_WEEKDAY})(?P<s2>,?\s+)(?P<d2>{_DATE})",
+    re.I,
+)
+
+
+def _fix_weekdays(text: str, start: str) -> str:
+    """Correct weekday names next to dates; the models often get them wrong."""
+    try:
+        first = datetime.date.fromisoformat(start)
+    except (TypeError, ValueError):
+        return text
+
+    def fix(m: re.Match) -> str:
+        date_text, weekday = m["d1"] or m["d2"], m["w1"] or m["w2"]
+        day = int(re.search(r"\d{1,2}", date_text).group())
+        month = re.search(_MONTH, date_text, re.I).group()[:3].title()
+        year = re.search(r"\d{4}", date_text)
+        try:
+            date = datetime.datetime.strptime(
+                f"{day} {month} {year.group() if year else first.year}", "%d %b %Y"
+            ).date()
+            if not year and date < first - datetime.timedelta(days=180):
+                date = date.replace(year=date.year + 1)  # a trip over New Year
+        except ValueError:
+            return m.group()
+        name = f"{date:%A}" if weekday.lower().endswith("day") else f"{date:%a}"
+        return f"{date_text}{m['s1']}{name}" if m["d1"] else f"{name}{m['s2']}{date_text}"
+
+    return _DATED_WEEKDAY.sub(fix, text)
+
+
+def _with_test_notice(text: str) -> str:
+    # Added by code, not the LLM, so it can never be dropped or reworded.
+    return f"{TEST_FARE_NOTICE}\n\n{text.replace(TEST_FARE_NOTICE, '').strip()}"
+
+
 def itinerary_agent(state: TravelState):
     feedback = (state.get("human_feedback") or "").strip()
     previous_draft = state.get("itinerary", "")
@@ -1133,7 +1392,7 @@ def itinerary_agent(state: TravelState):
     route_text = (state.get("route_facts") or {}).get("text", "")
     if route_text:
         sections.append(route_text)
-    add("Flight Results", "flight_results", "flight_agent", 2000)
+    add("Flight Results", "flight_results", "flight_agent", 3000)
     add("Hotel Results", "hotel_results", "hotel_agent", 2500)
     add("Weather Results", "weather_results", "weather_agent", 1000)
     if state.get("travel_facts"):
@@ -1182,10 +1441,17 @@ Accuracy rules:
   Otherwise write "check live fares" and give the budget total excluding flights.
 - Keep each quoted fare's departure city, airline and dates exactly as in
   Flight Results. If that city is not the one the plan departs from, label it,
-  e.g. "example fare from Chennai". Fare dates are examples only: the trip's
-  dates follow the requested length. Never turn a fare into one-way or
+  e.g. "example fare from Chennai". If Flight Results states "Trip dates", use
+  exactly those dates and say so if they are assumed. Otherwise fare dates are
+  examples only and the trip's dates follow the requested length. Never turn a fare into one-way or
   round-trip, or multiply it, unless the source says so.
-- Flight times and nonstop vs connecting: only as given in the Route facts.
+- Copy fares from Flight Results exactly, without rounding. Base the plan on
+  one listed fare and use its departure and arrival times. Plan nothing at the
+  destination before the outbound flight lands. On the last day, checkout and
+  every activity must end 3 hours before the return flight departs; if it
+  leaves in the morning, that day is only the airport transfer.
+- Flight times and nonstop vs connecting: as given with the fares in Flight
+  Results, otherwise only as given in the Route facts.
 - Airlines: only name airlines mentioned in Flight Results.
 - End with a short "Sources" list of the URLs you relied on.
 """
@@ -1196,6 +1462,9 @@ Accuracy rules:
         MAX_TOKENS["itinerary"],
     )
 
+    itinerary_text = _fix_weekdays(
+        itinerary_text, (state.get("route_facts") or {}).get("trip_start", "")
+    )
     flight_text = f"{state.get('flight_sources', '')}\n{state.get('flight_results', '')}"
     unsourced = _unsourced_fare_lines(itinerary_text, flight_text)
     issues = _flight_issues(itinerary_text, state.get("route_facts") or {}, flight_text)
@@ -1217,6 +1486,12 @@ Accuracy rules:
         approval_request += (
             "\n\nFact check: these flight details are wrong and will be corrected "
             "in the final plan:\n- " + "\n- ".join(issues)
+        )
+
+    if state.get("test_fares"):
+        itinerary_text = _with_test_notice(itinerary_text)
+        approval_request += (
+            "\n\nThe flight prices are Duffel test data, not real fares."
         )
 
     return {
@@ -1260,12 +1535,12 @@ def _plain(text: str) -> str:
 
 
 # Bare numbers in a fare table cell ("| Flights | 76,614 |"): comma-grouped
-# (incl. lakh style 1,25,114) or 5+ digits, so years like 2026 are ignored.
-_BARE_AMOUNT = re.compile(r"(?<![\d.])(\d{1,3}(?:,\d{2,3})+|\d{5,})(?![\d.])")
+# (incl. lakh style 1,25,114), space-grouped (28 851) or 5+ digits, so years like 2026 are ignored.
+_BARE_AMOUNT = re.compile(r"(?<![\d.])(\d{1,3}(?:,\d{2,3})+|\d{1,3}(?: \d{3})+|\d{5,})(?![\d.])")
 
 
 def _bare_amounts(text: str) -> set[int]:
-    return {int(m.group(1).replace(",", "")) for m in _BARE_AMOUNT.finditer(text)}
+    return {int(re.sub(r"[, ]", "", m.group(1))) for m in _BARE_AMOUNT.finditer(text)}
 
 
 def _amounts(text: str) -> set[int]:
@@ -1292,8 +1567,14 @@ def _unsourced_fare_lines(draft: str, sources: str) -> list[str]:
         if _EXCLUDING.search(line):
             continue
         cells = [c for c in line.split("|") if c.strip()]
-        is_fare_row = line.lstrip().startswith("|") and cells and _FARE_WORDS.search(cells[0])
-        for match in _FARE_WORDS.finditer(line):
+        # "| Flights (Emirates) | 28,851 |" is a fare row too.
+        is_fare_row = line.lstrip().startswith("|") and cells and (
+            _FARE_WORDS.search(cells[0]) or re.match(r"\W*flights?\b", cells[0], re.I)
+        )
+        matches = list(_FARE_WORDS.finditer(line))
+        if is_fare_row and not matches:
+            matches = [re.search(r"flights?", line, re.I)]
+        for match in matches:
             # Table row about a fare: check the whole row; otherwise only the
             # text right after the fare word.
             window = line if is_fare_row else line[match.end(): match.end() + _FARE_WINDOW]
@@ -1545,6 +1826,12 @@ Important:
         final_text = state.get("itinerary", "")
         calls = 0
 
+    final_text = _fix_weekdays(
+        final_text, (state.get("route_facts") or {}).get("trip_start", "")
+    )
+    if state.get("test_fares"):
+        final_text = _with_test_notice(final_text)
+
     return {
         "final_response": final_text,
         "messages": [AIMessage(content=final_text)],
@@ -1574,6 +1861,7 @@ Agents that can be re-run:
 - facts_agent: destination, origin or currency changed (visa, exchange rate)
 - budget_agent: anything that changes cost or the budget limit
 
+In trip_constraints, start_date is YYYY-MM-DD and travellers is a number.
 Only re-run agents whose results are affected. Changes to the day plan alone
 (add a rest day, reorder sights) need no re-run.
 
@@ -1774,6 +2062,7 @@ def _serialize_result(
         "travel_facts": result.get("travel_facts", ""),
         "unsourced_fares": result.get("unsourced_fares", []),
         "flight_issues": result.get("flight_issues", []),
+        "test_fares": result.get("test_fares", False),
         "itinerary": (
             interrupt_payload.get("draft_itinerary", "")
             if pause == "approval"
