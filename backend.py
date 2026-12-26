@@ -1807,69 +1807,131 @@ def _pending_pause(config: dict[str, Any]) -> str | None:
     return value.get("type", "approval") if isinstance(value, dict) else "approval"
 
 
-def answer_clarification(thread_id: str, answer: str):
-    """Resume a thread paused at a clarifying question, then plan the trip."""
+# =========================
+# Streaming runs: progress events while the graph works
+# =========================
+# Nodes shown to the user; the pause nodes (approval, clarify) and the
+# guardrail message are internal.
+_VISIBLE_NODES = {
+    "supervisor",
+    "revision_planner",
+    *RESEARCH_AGENTS,
+    "budget_agent",
+    "itinerary_agent",
+    "final_agent",
+}
+
+
+def _initial_state(user_input: str) -> dict[str, Any]:
+    return {
+        "messages": [HumanMessage(content=user_input)],
+        "user_query": user_input,
+        "guardrail_allowed": True,
+        "guardrail_reason": "",
+        "selected_agents": [],
+        "trip_constraints": _empty_constraints(),
+        "supervisor_reasoning": "",
+        "flight_results": "",
+        "hotel_results": "",
+        "weather_results": "",
+        "budget_results": "",
+        "itinerary": "",
+        "approval_request": "",
+        "approved": False,
+        "human_feedback": "",
+        "final_response": "",
+        "clarification_question": "",
+        "clarification_rounds": 0,
+        "llm_calls": 0,
+    }
+
+
+def _stream_graph(graph_input: Any, config: dict[str, Any], thread_id: str):
+    """
+    Run the graph and yield events:
+      {"type": "started", "thread_id"}
+      {"type": "progress", "node", "status": "running" | "done" | "failed",
+       "agents": [...] (when the supervisor or revision planner picked agents)}
+      {"type": "result", ...the same fields the JSON endpoints return}
+    Errors propagate to the caller after a "failed" progress event.
+    """
+    yield {"type": "started", "thread_id": thread_id}
+
+    # "tasks" mode reports each node when it starts and when it finishes,
+    # including parallel nodes, which "updates" alone cannot show.
+    running: set[str] = set()
+    try:
+        for task in travel_graph.stream(graph_input, config, stream_mode="tasks"):
+            name = task.get("name")
+            if name not in _VISIBLE_NODES:
+                continue
+            if "result" not in task and "error" not in task:
+                running.add(name)
+                yield {"type": "progress", "node": name, "status": "running"}
+                continue
+
+            running.discard(name)
+            if task.get("error"):
+                yield {"type": "progress", "node": name, "status": "failed"}
+                continue
+
+            event = {"type": "progress", "node": name, "status": "done"}
+            result = task.get("result") or {}
+            if (
+                name in ("supervisor", "revision_planner")
+                and result.get("guardrail_allowed", True) is not False
+                and not result.get("clarification_question")
+            ):
+                event["agents"] = result.get("selected_agents", [])
+            yield event
+    except Exception:
+        # A node that raises ends the stream before its finish event.
+        for name in sorted(running):
+            yield {"type": "progress", "node": name, "status": "failed"}
+        raise
+
+    snapshot = travel_graph.get_state(config)
+    result = {**snapshot.values, "__interrupt__": list(snapshot.interrupts)}
+    yield {"type": "result", **_serialize_result(result, thread_id)}
+
+
+def _final_result(events) -> dict[str, Any]:
+    """Drain a stream and return its result (for the non-streaming API)."""
+    result: dict[str, Any] = {}
+    for event in events:
+        if event["type"] == "result":
+            result = {k: v for k, v in event.items() if k != "type"}
+    return result
+
+
+def _thread_config(thread_id: str) -> dict[str, Any]:
     if not thread_id:
-        raise ValueError("thread_id is required to answer a question.")
-    config = {"configurable": {"thread_id": thread_id}}
+        raise ValueError("thread_id is required to continue a travel plan.")
+    return {"configurable": {"thread_id": thread_id}}
+
+
+# The stream_* functions validate before returning the generator, so a bad
+# request fails immediately (409/400) instead of halfway through a stream.
+def stream_travel_agent(user_input: str):
+    """Start a new travel-planning run (a fresh thread for every request)."""
+    # Reusing a thread would keep appending to the checkpointed history forever.
+    thread_id = f"user_{uuid.uuid4().hex}"
+    return _stream_graph(_initial_state(user_input), _thread_config(thread_id), thread_id)
+
+
+def stream_clarification(thread_id: str, answer: str):
+    """Resume a thread paused at a clarifying question, then plan the trip."""
+    config = _thread_config(thread_id)
     if _pending_pause(config) != "clarification":
         raise NoPendingQuestionError(
             "This request is not waiting for an answer - please start a new request."
         )
-    result = travel_graph.invoke(
-        Command(resume={"answer": answer.strip()}),
-        config=config,
-    )
-    return _serialize_result(result, thread_id)
+    return _stream_graph(Command(resume={"answer": answer.strip()}), config, thread_id)
 
 
-def run_travel_agent(user_input: str):
-    """Start a new travel-planning run and pause at human approval."""
-    # Every new request gets its own thread. Reusing a thread would keep
-    # appending to the checkpointed message history forever.
-    thread_id = f"user_{uuid.uuid4().hex}"
-
-    config = {"configurable": {"thread_id": thread_id}}
-
-    result = travel_graph.invoke(
-        {
-            "messages": [HumanMessage(content=user_input)],
-            "user_query": user_input,
-            "guardrail_allowed": True,
-            "guardrail_reason": "",
-            "selected_agents": [],
-            "trip_constraints": _empty_constraints(),
-            "supervisor_reasoning": "",
-            "flight_results": "",
-            "hotel_results": "",
-            "weather_results": "",
-            "budget_results": "",
-            "itinerary": "",
-            "approval_request": "",
-            "approved": False,
-            "human_feedback": "",
-            "final_response": "",
-            "clarification_question": "",
-            "clarification_rounds": 0,
-            "llm_calls": 0,
-        },
-        config=config,
-    )
-
-    return _serialize_result(result, thread_id)
-
-
-def resume_travel_agent(
-    thread_id: str,
-    approved: bool,
-    feedback: str = "",
-):
-    """Resume the paused LangGraph thread after human review."""
-    if not thread_id:
-        raise ValueError("thread_id is required to resume a travel plan.")
-
-    config = {"configurable": {"thread_id": thread_id}}
-
+def stream_resume_travel_agent(thread_id: str, approved: bool, feedback: str = ""):
+    """Resume the paused thread after human review."""
+    config = _thread_config(thread_id)
     # Resuming a thread with no pending interrupt silently returns the old
     # result, so reject it explicitly (e.g. double-clicked Approve).
     if _pending_pause(config) != "approval":
@@ -1877,15 +1939,21 @@ def resume_travel_agent(
             "This travel plan is not waiting for approval. "
             "It may already be finalized - please start a new request."
         )
-
-    result = travel_graph.invoke(
-        Command(
-            resume={
-                "approved": approved,
-                "feedback": feedback.strip(),
-            }
-        ),
-        config=config,
+    return _stream_graph(
+        Command(resume={"approved": approved, "feedback": feedback.strip()}),
+        config,
+        thread_id,
     )
 
-    return _serialize_result(result, thread_id)
+
+def run_travel_agent(user_input: str):
+    """Start a new travel-planning run and pause at human approval."""
+    return _final_result(stream_travel_agent(user_input))
+
+
+def answer_clarification(thread_id: str, answer: str):
+    return _final_result(stream_clarification(thread_id, answer))
+
+
+def resume_travel_agent(thread_id: str, approved: bool, feedback: str = ""):
+    return _final_result(stream_resume_travel_agent(thread_id, approved, feedback))

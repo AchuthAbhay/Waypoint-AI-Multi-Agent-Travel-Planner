@@ -1,12 +1,15 @@
 from pathlib import Path
+import json
+import queue
 import re
+import threading
 import traceback
 
 import groq
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -17,6 +20,9 @@ from backend import (
     answer_clarification,
     run_travel_agent,
     resume_travel_agent,
+    stream_clarification,
+    stream_resume_travel_agent,
+    stream_travel_agent,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -39,8 +45,8 @@ app.mount(
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 
-def _rate_limited(exc: Exception) -> JSONResponse | None:
-    """A friendly 429 when every Groq model is out of quota."""
+def _rate_limit_message(exc: Exception) -> str | None:
+    """A friendly message when every Groq model is out of quota."""
     if not isinstance(exc, groq.RateLimitError):
         return None
     wait = re.search(r"try again in (\w[\w.]*?)\.?(?:\s|$)", str(exc))
@@ -48,12 +54,70 @@ def _rate_limited(exc: Exception) -> JSONResponse | None:
     if wait:
         # "2m6.14s" -> "2m6s"
         when = " Please try again in about " + re.sub(r"[.]\d+", "", wait.group(1)) + "."
-    return JSONResponse(
-        status_code=429,
-        content={
-            "success": False,
-            "error": "The AI service's usage limit has been reached." + when,
-        },
+    return "The AI service's usage limit has been reached." + when
+
+
+def _rate_limited(exc: Exception) -> JSONResponse | None:
+    message = _rate_limit_message(exc)
+    if message is None:
+        return None
+    return JSONResponse(status_code=429, content={"success": False, "error": message})
+
+
+def _error(status: int, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"success": False, "error": message})
+
+
+# How often to send an SSE comment while an agent is busy, so proxies do not
+# close a connection that is quiet during a long LLM call.
+KEEPALIVE_SECONDS = 10
+
+
+def _event_stream(events) -> StreamingResponse:
+    """
+    Send workflow events as Server-Sent Events.
+
+    The graph runs in its own thread and hands events over a queue, so the
+    response can send keep-alives while a single step takes a long time.
+    """
+    done = object()
+    channel: queue.Queue = queue.Queue()
+
+    def run() -> None:
+        try:
+            for event in events:
+                channel.put(event)
+        except Exception as exc:
+            message = _rate_limit_message(exc)
+            if message is None:
+                print("STREAM ERROR:", exc)
+                traceback.print_exc()
+            channel.put({
+                "type": "error",
+                "status": 429 if message else 500,
+                "error": message or str(exc),
+            })
+        finally:
+            channel.put(done)
+
+    threading.Thread(target=run, daemon=True).start()
+
+    def body():
+        while True:
+            try:
+                item = channel.get(timeout=KEEPALIVE_SECONDS)
+            except queue.Empty:
+                yield ": keep-alive\n\n"
+                continue
+            if item is done:
+                return
+            yield f"data: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
+
+    return StreamingResponse(
+        body(),
+        media_type="text/event-stream",
+        # no-transform/X-Accel-Buffering stop proxies from buffering the stream.
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )
 
 
@@ -206,6 +270,41 @@ def clarify_travel_request(request_data: ClarificationAnswer):
         )
 
 
+# Streaming versions of the three endpoints above: the same validation and
+# result, plus progress events while the agents work. Validation errors are
+# returned as normal JSON before the stream starts.
+@app.post("/api/travel/stream")
+def travel_planner_stream(request_data: TravelRequest):
+    user_message = request_data.message.strip()
+    if not user_message:
+        return _error(400, "Message cannot be empty.")
+    return _event_stream(stream_travel_agent(user_message))
+
+
+@app.post("/api/travel/approve/stream")
+def approve_travel_plan_stream(request_data: ApprovalRequest):
+    if not request_data.approved and not request_data.feedback.strip():
+        return _error(400, "Please provide revision feedback when rejecting the draft.")
+    try:
+        events = stream_resume_travel_agent(
+            request_data.thread_id, request_data.approved, request_data.feedback
+        )
+    except NoPendingApprovalError as exc:
+        return _error(409, str(exc))
+    return _event_stream(events)
+
+
+@app.post("/api/travel/clarify/stream")
+def clarify_travel_request_stream(request_data: ClarificationAnswer):
+    if not request_data.answer.strip():
+        return _error(400, "Please answer the question.")
+    try:
+        events = stream_clarification(request_data.thread_id, request_data.answer)
+    except NoPendingQuestionError as exc:
+        return _error(409, str(exc))
+    return _event_stream(events)
+
+
 @app.get("/health")
 async def health_check():
     return {
@@ -217,6 +316,7 @@ async def health_check():
             "human_in_the_loop",
             "clarifying_questions",
             "parallel_agents",
+            "streaming_progress",
         ],
     }
 

@@ -52,6 +52,16 @@ The research agents run in parallel, then the plan is assembled:
 
 The itinerary is reviewed by a human before the final response is generated. The reviewer can approve the draft or send revision feedback. A revision planner then decides which agents to re-run (in parallel) and the revised draft goes back for review.
 
+### Live Progress
+
+While the agents work, the page shows each step as it starts and finishes (for example "Searching flights... 4.2s"), including the agents that run in parallel. The streaming endpoints send Server-Sent Events:
+
+- `POST /api/travel/stream` - start a request
+- `POST /api/travel/clarify/stream` - answer a clarifying question
+- `POST /api/travel/approve/stream` - approve or revise a draft
+
+Each stream sends `started`, then `progress` events (`node`, `status`: running / done / failed), then one `result` (the same fields as the JSON endpoints) or an `error`. The original JSON endpoints still work.
+
 ### FastAPI + Static Frontend
 
 The HTML frontend is served with FastAPI and the static assets are mounted under the `/static` path.

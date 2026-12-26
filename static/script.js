@@ -16,6 +16,174 @@ const AGENT_LABELS = {
   itinerary_agent: "Itinerary Agent"
 };
 
+// Progress text for each step: [while running, when done].
+const STEP_TEXT = {
+  supervisor: ["Understanding your request", "Request understood"],
+  revision_planner: ["Planning the revision", "Revision planned"],
+  flight_agent: ["Searching flights", "Flights researched"],
+  hotel_agent: ["Finding hotels", "Hotels found"],
+  weather_agent: ["Checking the weather", "Weather checked"],
+  facts_agent: ["Checking visa rules and exchange rates", "Visa and currency checked"],
+  budget_agent: ["Estimating the budget", "Budget estimated"],
+  itinerary_agent: ["Writing the draft itinerary", "Draft itinerary written"],
+  final_agent: ["Polishing the final plan", "Final plan ready"]
+};
+
+const progress = {
+  steps: new Map(),
+  startedAt: 0,
+  timer: null
+};
+
+function formatSeconds(ms) {
+  const seconds = ms / 1000;
+  return seconds < 10 ? `${seconds.toFixed(1)}s` : `${Math.round(seconds)}s`;
+}
+
+function startProgress(title) {
+  const section = document.getElementById("progressSection");
+  document.getElementById("progressList").innerHTML = "";
+  document.getElementById("progressTitle").textContent = title;
+  progress.steps.clear();
+  progress.startedAt = Date.now();
+
+  const timerBadge = document.getElementById("progressTimer");
+  timerBadge.textContent = "0s";
+  clearInterval(progress.timer);
+  progress.timer = setInterval(() => {
+    timerBadge.textContent = formatSeconds(Date.now() - progress.startedAt);
+  }, 500);
+
+  section.classList.remove("hidden");
+  section.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function finishProgress(title) {
+  clearInterval(progress.timer);
+  progress.timer = null;
+  document.getElementById("progressTitle").textContent = title;
+  document.getElementById("progressTimer").textContent =
+    `Done in ${formatSeconds(Date.now() - progress.startedAt)}`;
+}
+
+function progressStep(node) {
+  if (progress.steps.has(node)) {
+    return progress.steps.get(node);
+  }
+  const item = document.createElement("li");
+  item.className = "progress-step waiting";
+  item.innerHTML = '<span class="step-icon" aria-hidden="true"></span>' +
+    '<span class="step-text"></span><span class="step-time">waiting</span>';
+  item.querySelector(".step-text").textContent = (STEP_TEXT[node] || [node])[0];
+  document.getElementById("progressList").appendChild(item);
+
+  const step = { item, startedAt: 0 };
+  progress.steps.set(node, step);
+  return step;
+}
+
+function updateProgress(event) {
+  const step = progressStep(event.node);
+  const [runningText, doneText] = STEP_TEXT[event.node] || [event.node, event.node];
+  const text = step.item.querySelector(".step-text");
+  const time = step.item.querySelector(".step-time");
+  step.item.className = `progress-step ${event.status}`;
+
+  if (event.status === "running") {
+    step.startedAt = Date.now();
+    text.textContent = `${runningText}...`;
+    time.textContent = "working";
+  } else {
+    text.textContent = event.status === "done" ? doneText : `${runningText} failed`;
+    time.textContent = step.startedAt ? formatSeconds(Date.now() - step.startedAt) : "";
+  }
+
+  // Once the plan is known, list the steps still to come.
+  (event.agents || []).forEach((agent) => progressStep(agent));
+}
+
+// POST to a streaming endpoint and handle its Server-Sent Events.
+// Resolves with the final result (same fields as the JSON endpoints).
+async function streamWorkflow(url, payload, title) {
+  startProgress(title);
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Accept": "text/event-stream"
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const contentType = response.headers.get("Content-Type") || "";
+  if (!response.ok || !contentType.includes("text/event-stream")) {
+    // Validation errors (400/409) come back as plain JSON before any stream.
+    let message = `Request failed (${response.status}).`;
+    try {
+      const data = await response.json();
+      message = data.error || message;
+    } catch (parseError) {
+      // Not JSON: keep the generic message.
+    }
+    throw new Error(message);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let result = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary;
+    while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+
+      // Lines starting with ":" are keep-alive comments.
+      const data = block
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+      if (!data) {
+        continue;
+      }
+
+      const event = JSON.parse(data);
+      if (event.type === "started") {
+        currentThreadId = event.thread_id;
+      } else if (event.type === "progress") {
+        updateProgress(event);
+      } else if (event.type === "error") {
+        finishProgress("Something went wrong");
+        throw new Error(event.error || "The travel workflow failed.");
+      } else if (event.type === "result") {
+        result = { success: true, ...event };
+      }
+    }
+  }
+
+  if (!result) {
+    finishProgress("Connection lost");
+    throw new Error("The connection closed before the plan was finished. Please try again.");
+  }
+
+  finishProgress(
+    result.requires_clarification ? "A question for you" :
+    result.requires_approval ? "Draft ready for review" :
+    result.guardrail_allowed === false ? "Request not supported" :
+    "Final plan ready"
+  );
+  return result;
+}
+
 function setPrompt(text) {
   document.getElementById("userInput").value = text;
 }
@@ -184,23 +352,13 @@ async function submitClarification() {
   setLoading(true, "draft");
 
   try {
-    const response = await fetch("/api/travel/clarify", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        thread_id: currentThreadId,
-        answer: answer
-      })
-    });
-
-    const data = await response.json();
-
-    if (!response.ok || !data.success) {
-      throw new Error(data.error || "Could not continue the travel request.");
-    }
-
+    // The question box stays (disabled) until the answer succeeds, so a
+    // failed request does not lose what the traveller typed.
+    const data = await streamWorkflow(
+      "/api/travel/clarify/stream",
+      { thread_id: currentThreadId, answer: answer },
+      "Planning your trip"
+    );
     handleWorkflowResponse(data);
   } catch (error) {
     showError(error.message);
@@ -243,22 +401,12 @@ async function sendMessage() {
   setLoading(true, "draft");
 
   try {
-    const response = await fetch("/api/travel", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        message: message
-      })
-    });
-
-    const data = await response.json();
-
-    if (!response.ok || !data.success) {
-      throw new Error(data.error || "Something went wrong.");
-    }
-
+    document.getElementById("resultSection").classList.add("hidden");
+    const data = await streamWorkflow(
+      "/api/travel/stream",
+      { message: message },
+      "Working on your trip"
+    );
     handleWorkflowResponse(data);
   } catch (error) {
     showError(error.message);
@@ -291,23 +439,11 @@ async function submitApproval(approved) {
   setLoading(true, "approval");
 
   try {
-    const response = await fetch("/api/travel/approve", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        thread_id: currentThreadId,
-        approved: approved,
-        feedback: feedback
-      })
-    });
-
-    const data = await response.json();
-
-    if (!response.ok || !data.success) {
-      throw new Error(data.error || "Could not resume the travel workflow.");
-    }
+    const data = await streamWorkflow(
+      "/api/travel/approve/stream",
+      { thread_id: currentThreadId, approved: approved, feedback: feedback },
+      approved ? "Writing your final plan" : "Revising your draft"
+    );
 
     // A revision comes back as a new draft for another review.
     handleWorkflowResponse(data);

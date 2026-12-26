@@ -721,3 +721,77 @@ footer::after {
 
     .approval-section { grid-template-columns: 1fr; }
 }
+
+/* ---------- Live progress ---------- */
+.progress-list {
+    list-style: none;
+    display: grid;
+    gap: 8px;
+}
+
+.progress-step {
+    display: grid;
+    grid-template-columns: 22px 1fr auto;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-radius: 2px;
+    background: var(--panel-raised);
+    color: var(--text-muted);
+    font-size: 0.86rem;
+}
+
+.progress-step .step-icon {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid var(--border);
+    justify-self: center;
+}
+
+.progress-step .step-time {
+    font-size: 0.76rem;
+    color: var(--text-muted);
+}
+
+.progress-step.running {
+    color: var(--text);
+    border-color: var(--border-bright);
+}
+
+.progress-step.running .step-icon {
+    border-color: var(--orange);
+    border-top-color: transparent;
+    animation: step-spin 0.8s linear infinite;
+}
+
+.progress-step.done {
+    color: var(--text);
+}
+
+.progress-step.done .step-icon {
+    border-color: var(--amber);
+    background: var(--amber);
+}
+
+.progress-step.failed {
+    color: #ff9a7c;
+    border-color: rgba(193, 70, 44, 0.55);
+}
+
+.progress-step.failed .step-icon {
+    border-color: var(--red);
+    background: var(--red);
+}
+
+@keyframes step-spin {
+    to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .progress-step.running .step-icon {
+        animation: none;
+        background: var(--orange);
+    }
+}
