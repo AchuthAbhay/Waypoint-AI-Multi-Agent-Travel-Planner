@@ -7,13 +7,18 @@ os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
 from typing import Any, TypedDict, Annotated
+import datetime
+import math
 import operator
 import uuid
 import asyncio
 import json
-import psycopg
+import re
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from langgraph.graph import StateGraph, START, END
+import groq
+from langchain_core.runnables import Runnable
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command, interrupt
 from langchain_core.messages import (
@@ -23,11 +28,16 @@ from langchain_core.messages import (
     SystemMessage,
 )
 from langchain_groq import ChatGroq
+import airportsdata
+import pycountry
+import requests
 
 
+# aviation_mcp_call stays available in mcp_client, but the free AviationStack
+# plan rejects the reference endpoints (list_airports, routes), so the flight
+# agent uses offline airport data plus a sourced web search instead.
 from mcp_client import (
     tavily_mcp_search,
-    aviation_mcp_call,
     extract_destination,
     forecast_mcp_search,
     weather_mcp_search,
@@ -50,18 +60,54 @@ def get_database_url():
     return database_url
 
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+# Same lookup as mcp_client: GROQ_API_KEY, or the first GROQ_API_KEY_<n>.
+from mcp_client import GROQ_API_KEY
 
 if not GROQ_API_KEY:
-    raise ValueError("GROQ_API_KEY is missing. Please add it to your .env file.")
+    raise ValueError(
+        "GROQ_API_KEY is missing. Add GROQ_API_KEY (or GROQ_API_KEY_1) to your .env file."
+    )
 
 # =========================
-# LLM - original model kept
+# LLMs
 # =========================
-llm = ChatGroq(
-    model="openai/gpt-oss-120b",
+# Groq's free tier allows ~8,000 tokens per minute *per model*, and a single
+# request (prompt + max_tokens) larger than that is rejected outright with 413.
+# So: every call gets an explicit max_tokens, prompts are kept lean, routing
+# work runs on a smaller model with its own limit, and 429s are retried
+# (the Groq SDK honours the retry-after header).
+MAIN_MODEL = "openai/gpt-oss-120b"
+FAST_MODEL = "openai/gpt-oss-20b"
+
+# gpt-oss reasoning tokens count toward max_tokens; "low" keeps them from
+# eating the whole budget and returning an empty answer.
+main_llm = ChatGroq(
+    model=MAIN_MODEL,
     api_key=GROQ_API_KEY,
+    max_retries=6,
+    reasoning_effort="low",
 )
+
+fast_llm = ChatGroq(
+    model=FAST_MODEL,
+    api_key=GROQ_API_KEY,
+    max_retries=6,
+    reasoning_effort="low",
+)
+
+# Once the large model's daily token quota (TPD) is used up, every call fails
+# with a 429 for minutes or hours. Fall back to the small model, which has a
+# separate quota, instead of failing the whole request.
+llm = main_llm.with_fallbacks([fast_llm], exceptions_to_handle=(groq.RateLimitError,))
+
+# Output caps per call (input + cap must stay well under 8k tokens).
+MAX_TOKENS = {
+    "routing": 1024,
+    "flight": 1200,
+    "budget": 1500,
+    "itinerary": 3000,
+    "final": 3000,
+}
 
 # =========================
 # State - original fields kept, new control fields added
@@ -79,18 +125,29 @@ class TravelState(TypedDict, total=False):
 
     # Original specialist results
     flight_results: str
+    flight_sources: str
     hotel_results: str
     weather_results: str
     itinerary: str
 
     # New budget + HITL state
     budget_results: str
+    travel_facts: str
+    unsourced_fares: list[str]
+    # Computed flight times + airline routing, and draft lines that break them.
+    route_facts: dict[str, Any]
+    flight_issues: list[str]
     approval_request: str
     approved: bool
     human_feedback: str
     final_response: str
 
-    llm_calls: int
+    # Clarifying question asked before planning when key details are missing.
+    clarification_question: str
+    clarification_rounds: int
+
+    # Summed across nodes: parallel agents each return the calls they made.
+    llm_calls: Annotated[int, operator.add]
 
 
 # =========================
@@ -100,6 +157,7 @@ KNOWN_AGENTS = {
     "flight_agent",
     "hotel_agent",
     "weather_agent",
+    "facts_agent",
     "budget_agent",
     "itinerary_agent",
 }
@@ -108,19 +166,43 @@ AGENT_ORDER = [
     "flight_agent",
     "hotel_agent",
     "weather_agent",
+    "facts_agent",
     "budget_agent",
     "itinerary_agent",
 ]
 
 
-def _llm_text(system_prompt: str, user_prompt: str) -> str:
-    response = llm.invoke(
+def _today() -> str:
+    return datetime.date.today().strftime("%d %B %Y")
+
+
+def _invoke(
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int,
+    model: Runnable | None = None,
+) -> str:
+    """Call an LLM with an explicit output cap and return non-empty text."""
+    response = (model or llm).invoke(
         [
-            SystemMessage(content=system_prompt),
+            # Without the date, the model guesses the season and year.
+            SystemMessage(content=f"{system_prompt} Today's date is {_today()}."),
             HumanMessage(content=user_prompt),
-        ]
+        ],
+        max_tokens=max_tokens,
     )
-    return str(response.content)
+    text = str(response.content).strip()
+    if not text:
+        raise RuntimeError(
+            "The model returned an empty answer "
+            "(its output budget was probably used up by reasoning)."
+        )
+    return text
+
+
+def _llm_text(system_prompt: str, user_prompt: str) -> str:
+    # Guardrail + supervisor routing: small JSON answers, fast model.
+    return _invoke(system_prompt, user_prompt, MAX_TOKENS["routing"], fast_llm)
 
 
 def _json_from_llm(text: str) -> dict[str, Any]:
@@ -134,10 +216,48 @@ def _json_from_llm(text: str) -> dict[str, Any]:
     return json.loads(text[start : end + 1])
 
 
+# Keep raw tool output small enough for the downstream prompts
+# (Groq tokens-per-minute limits are tight on the free tier).
+MAX_TOOL_CHARS = 4000
+
+
+def _truncate(text: Any, limit: int = MAX_TOOL_CHARS) -> str:
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n...[truncated]"
+
+
+def _constraint(state: "TravelState", key: str) -> str:
+    value = (state.get("trip_constraints") or {}).get(key, "")
+    return str(value or "").strip()
+
+
+def _resolve_destination(state: "TravelState") -> tuple[str, int]:
+    """
+    Return (destination, extra_llm_calls).
+
+    Uses the supervisor's extracted destination and only falls back
+    to a separate LLM extraction when the supervisor did not provide one.
+    """
+    destination = _constraint(state, "destination")
+    if destination:
+        return destination, 0
+
+    try:
+        return extract_destination(state["user_query"]).strip(" .\"'"), 1
+    except Exception as exc:
+        print(f"Destination extraction failed: {type(exc).__name__}: {exc}")
+        return "", 1
+
+
 def _empty_constraints() -> dict[str, Any]:
     return {
         "destination": "",
+        "weather_city": "",
         "origin": "",
+        "home_currency": "",
+        "destination_currency": "",
         "duration": "",
         "budget": "",
         "travel_style": "",
@@ -148,9 +268,16 @@ def _empty_constraints() -> dict[str, Any]:
 # =========================
 # Supervisor Agent + Input Guardrail
 # =========================
+# "Suggest a beach destination..." needs no destination from the user.
+_SUGGESTION_REQUEST = re.compile(
+    r"\b(suggest|recommend|ideas?|options|where should|which (country|city|place|destination))",
+    re.I,
+)
+
+
 def supervisor_agent(state: TravelState):
     query = state["user_query"]
-    llm_calls = state.get("llm_calls", 0)
+    llm_calls = 0
 
     guardrail_prompt = f"""
 Determine whether the following request belongs to travel planning or travel
@@ -216,19 +343,46 @@ Available agents:
 - budget_agent: cost, affordability, price limits, or budget feasibility
 - itinerary_agent: creates the integrated travel plan and must always be included
 
+For a request to plan a whole trip, include every specialist agent.
+
 Return strict JSON only using this schema:
 {{
   "selected_agents": ["flight_agent", "hotel_agent", "weather_agent", "budget_agent", "itinerary_agent"],
   "trip_constraints": {{
     "destination": "",
+    "weather_city": "",
     "origin": "",
+    "home_currency": "",
+    "destination_currency": "",
     "duration": "",
     "budget": "",
     "travel_style": "",
     "special_preferences": []
   }},
-  "reasoning": ""
+  "reasoning": "",
+  "clarifying_question": ""
 }}
+
+Clarifying question:
+- Set clarifying_question to ONE short, friendly question only when the request
+  cannot be planned without more details: no destination for a trip, flight,
+  hotel or weather request (for example "all country flight info" or "plan my
+  holiday"), or flights requested without a departure city.
+- Ask for every essential missing detail in that one question (destination,
+  departure city, dates or trip length, budget).
+- Leave it "" when the destination and departure city are both known.
+- Leave it "" when the user asks you to suggest or compare destinations (for
+  example "suggest a beach destination in Asia for December"): the planner
+  will recommend one, so do not ask where they want to go.
+
+Constraint rules:
+- destination: the destination city or country as the user wrote it.
+- weather_city: a single city name for a weather lookup. If the destination is
+  a country, use its main tourist city (for example "Tokyo" for Japan).
+- origin: the departure city or country, or "" if not given.
+- home_currency: ISO 4217 code of the traveller's home currency (from the
+  origin, or the currency the budget is written in), for example "INR".
+- destination_currency: ISO 4217 code used at the destination, e.g. "JPY".
 
 User request:
 {query}
@@ -255,7 +409,32 @@ User request:
         if isinstance(parsed_constraints, dict):
             constraints.update(parsed_constraints)
 
+        # Weather and facts (exchange rate + visa) are cheap lookups with no
+        # LLM call and matter for any trip, but the small routing model skips
+        # them unless the user literally asks. Enforce them for a destination.
+        if str(constraints.get("destination") or "").strip():
+            selected_agents = [
+                a for a in AGENT_ORDER
+                if a in selected_agents or a in ("weather_agent", "facts_agent")
+            ]
+
         reasoning = str(parsed.get("reasoning", "")).strip()
+        question = str(parsed.get("clarifying_question") or "").strip()
+        if _constraint({"trip_constraints": constraints}, "destination") and _constraint(
+            {"trip_constraints": constraints}, "origin"
+        ):
+            question = ""  # Enough to plan; do not make the traveller wait.
+        # The routing model sometimes skips the question; a flight search
+        # without a destination only produces a generic template.
+        if (
+            not question
+            and not str(constraints.get("destination") or "").strip()
+            and "flight_agent" in selected_agents
+            and not _SUGGESTION_REQUEST.search(query)
+        ):
+            question = (
+                "Where would you like to fly to and from, when, and for how long?"
+            )
         llm_calls += 1
     except Exception as exc:
         print(f"Supervisor fallback used: {exc}")
@@ -266,6 +445,11 @@ User request:
             "Supervisor parsing failed, so the original full travel workflow "
             "was selected as a safe fallback."
         )
+        question = ""
+
+    # Ask at most MAX_CLARIFICATIONS times, then plan with what we have.
+    if state.get("clarification_rounds", 0) >= MAX_CLARIFICATIONS:
+        question = ""
 
     return {
         "guardrail_allowed": True,
@@ -273,6 +457,7 @@ User request:
         "selected_agents": selected_agents,
         "trip_constraints": constraints,
         "supervisor_reasoning": reasoning,
+        "clarification_question": question,
         "messages": [AIMessage(content="Supervisor created the agent plan.")],
         "llm_calls": llm_calls,
     }
@@ -292,82 +477,430 @@ def guardrail_blocked_agent(state: TravelState):
 
 
 # =========================
-# Flight Agent - original behavior kept
+# Clarifying question - Human-in-the-Loop before planning
 # =========================
-FLIGHT_AGENT_PROMPT = """
-You are a travel flight expert.
+MAX_CLARIFICATIONS = 1
 
+
+def clarify_agent(state: TravelState):
+    question = state.get("clarification_question", "")
+    # Do not wrap interrupt() in try/except. LangGraph uses it to pause execution.
+    reply = interrupt(
+        {
+            "type": "clarification",
+            "question": question,
+            "supervisor_reasoning": state.get("supervisor_reasoning", ""),
+            "expected_response": {"answer": "The traveller's reply"},
+        }
+    )
+    answer = str((reply or {}).get("answer", "")).strip()
+    query = state["user_query"]
+    if answer:
+        query = f"{query}\n\nMore details from the traveller ({question}): {answer}"
+
+    # Back to the supervisor, which re-reads the enriched request.
+    return {
+        "user_query": query,
+        "clarification_question": "",
+        "clarification_rounds": state.get("clarification_rounds", 0) + 1,
+        "messages": [HumanMessage(content=answer or "(no answer)")],
+    }
+
+
+# =========================
+# Flight Agent - offline airports + sourced fare search
+# =========================
+_AIRPORTS: dict[str, dict[str, Any]] | None = None
+_MILITARY = re.compile(r"air base|air force|\bafb\b|naval|army|military", re.I)
+
+
+def _is_country(place: str) -> bool:
+    try:
+        pycountry.countries.lookup(place)
+        return True
+    except LookupError:
+        return False
+
+
+def _find_airports(place: str, limit: int = 3) -> list[dict[str, Any]]:
+    """Airports serving a city (offline airportsdata; international first)."""
+    global _AIRPORTS
+    place = (place or "").strip()
+    if not place:
+        return []
+    if _AIRPORTS is None:
+        _AIRPORTS = airportsdata.load("IATA")
+
+    # IATA codes first: "BLR" is Bengaluru, not Belarus's ISO code.
+    if len(place) == 3 and place.upper() in _AIRPORTS:
+        return [_AIRPORTS[place.upper()]]
+    if _is_country(place):
+        return []
+
+    def civil(airport: dict[str, Any]) -> bool:
+        return not _MILITARY.search(airport["name"])
+
+    key = place.lower()
+    matches = [a for a in _AIRPORTS.values() if a["city"].lower() == key and civil(a)]
+    if not matches:
+        matches = [a for a in _AIRPORTS.values() if a["subd"].lower() == key and civil(a)]
+    matches.sort(key=lambda a: "international" not in a["name"].lower())
+    return matches[:limit]
+
+
+def _describe_airports(place: str) -> str:
+    if not place:
+        return "Not specified by the user."
+    airports = _find_airports(place)
+    if airports:
+        return "; ".join(f"{a['name']} ({a['iata']})" for a in airports)
+    if _is_country(place):
+        return (
+            f"Only the country ({place}) was given, not a city: list its main "
+            "international gateway airports."
+        )
+    return f"No airport match found for '{place}'."
+
+
+# =========================
+# Route facts (deterministic): flight times and airline routing
+# =========================
+# The LLMs guess flight times and call connecting flights "direct" (Etihad to
+# Dubai, Korean Air to Tokyo). These facts come from airport coordinates and
+# airline hubs instead, and the draft is checked against them.
+
+# Main gateways for common origin countries (airportsdata has no traffic data).
+_MAJOR_GATEWAYS = {
+    "IN": ["DEL", "BOM", "BLR", "MAA", "HYD", "CCU"],
+    "US": ["JFK", "LAX", "ORD", "SFO", "ATL"],
+    "GB": ["LHR", "MAN"],
+    "CA": ["YYZ", "YVR"],
+    "AU": ["SYD", "MEL"],
+    "AE": ["DXB", "AUH"],
+    "JP": ["HND", "NRT", "KIX"],
+    "CN": ["PEK", "PVG", "CAN"],
+    "TH": ["BKK", "HKT"],
+    "DE": ["FRA", "MUC"],
+    "SG": ["SIN"],
+}
+
+# Hub carriers fly nonstop only to and from their hub. Matched ignoring case
+# ("KOREAN AIR"), except the codes ANA, JAL and KLM; "Arab Emirates" is the country.
+_HUB_AIRLINES = [
+    ("Emirates", r"(?<!Arab )\bEmirates\b", ["DXB"]),
+    ("flydubai", r"\b[Ff]ly ?[Dd]ubai\b", ["DXB"]),
+    ("Etihad", r"\bEtihad\b", ["AUH"]),
+    ("Air Arabia", r"\bAir Arabia\b", ["SHJ"]),
+    ("Qatar Airways", r"\bQatar Airways\b", ["DOH"]),
+    ("Gulf Air", r"\bGulf Air\b", ["BAH"]),
+    ("Oman Air", r"\bOman Air\b", ["MCT"]),
+    ("Saudia", r"\bSaudia\b", ["JED", "RUH"]),
+    ("Kuwait Airways", r"\bKuwait Airways\b", ["KWI"]),
+    ("Turkish Airlines", r"\bTurkish Airlines\b", ["IST"]),
+    ("Korean Air", r"\bKorean Air\b", ["ICN"]),
+    ("Asiana", r"\bAsiana\b", ["ICN"]),
+    ("Cathay Pacific", r"\bCathay\b", ["HKG"]),
+    ("SriLankan Airlines", r"\bSri ?Lankan\b", ["CMB"]),
+    ("Singapore Airlines", r"\bSingapore Airlines\b", ["SIN"]),
+    ("Scoot", r"\bScoot\b", ["SIN"]),
+    ("Thai Airways", r"\bThai Airways\b", ["BKK"]),
+    ("Malaysia Airlines", r"\bMalaysia Airlines\b", ["KUL"]),
+    ("Vietnam Airlines", r"\bVietnam Airlines\b", ["HAN", "SGN"]),
+    ("China Eastern", r"\bChina Eastern\b", ["PVG"]),
+    ("China Southern", r"\bChina Southern\b", ["CAN"]),
+    ("Air China", r"\bAir China\b", ["PEK"]),
+    ("ANA", r"(?-i:\bANA\b)|\bAll Nippon\b", ["HND", "NRT"]),
+    ("Japan Airlines", r"\bJapan Airlines\b|(?-i:\bJAL\b)", ["HND", "NRT"]),
+    ("Lufthansa", r"\bLufthansa\b", ["FRA", "MUC"]),
+    ("British Airways", r"\bBritish Airways\b", ["LHR"]),
+    ("Virgin Atlantic", r"\bVirgin Atlantic\b", ["LHR"]),
+    ("Air France", r"\bAir France\b", ["CDG"]),
+    ("KLM", r"(?-i:\bKLM\b)", ["AMS"]),
+    ("Finnair", r"\bFinnair\b", ["HEL"]),
+    ("Ethiopian Airlines", r"\bEthiopian\b", ["ADD"]),
+    ("Kenya Airways", r"\bKenya Airways\b", ["NBO"]),
+]
+_HUB_AIRLINES = [(label, re.compile(rx, re.I), hubs) for label, rx, hubs in _HUB_AIRLINES]
+
+# Older names the model or a web page may use for the same city.
+_CITY_ALIASES = {
+    "new delhi": ["delhi"],
+    "bangalore": ["bengaluru"],
+    "mumbai": ["bombay"],
+    "chennai": ["madras"],
+    "kolkata": ["calcutta"],
+}
+
+# Cruise speed plus taxi/climb time: within about an hour of airline schedules.
+_KMH = 800
+_OVERHEAD_H = 0.5
+_CONNECTION_H = 2.0
+
+
+def _airport(code: str) -> dict[str, Any] | None:
+    _find_airports("")  # loads the database
+    return (_AIRPORTS or {}).get(code)
+
+
+def _endpoint(place: str) -> dict[str, Any]:
+    """Airports for a city, IATA code or country, as plain (checkpointable) data."""
+    place = (place or "").strip()
+    if not place:
+        return {"place": "", "iata": [], "country": ""}
+    airports = _find_airports(place)
+    if airports:
+        return {"place": place, "iata": [a["iata"] for a in airports], "country": ""}
+    if _is_country(place):
+        cc = pycountry.countries.lookup(place).alpha_2
+        codes = [c for c in _MAJOR_GATEWAYS.get(cc, []) if _airport(c)]
+        if not codes:
+            codes = [
+                a["iata"] for a in (_AIRPORTS or {}).values()
+                if a["country"] == cc and a["iata"]
+                and "international" in a["name"].lower()
+                and not _MILITARY.search(a["name"])
+            ][:8]
+        return {"place": place, "iata": codes, "country": cc}
+    return {"place": place, "iata": [], "country": ""}
+
+
+def _flight_hours(a: str, b: str) -> float:
+    pa, pb = _airport(a), _airport(b)
+    lat1, lon1, lat2, lon2 = map(math.radians, (pa["lat"], pa["lon"], pb["lat"], pb["lon"]))
+    h = (math.sin((lat2 - lat1) / 2) ** 2
+         + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2)
+    km = 2 * 6371 * math.asin(math.sqrt(h))
+    return km / _KMH + _OVERHEAD_H
+
+
+def _half(hours: float) -> float:
+    return max(0.5, round(hours * 2) / 2)
+
+
+def _span(values: list[float]) -> tuple[float, float]:
+    return _half(min(values)), _half(max(values))
+
+
+def _fmt_span(span: tuple[float, float]) -> str:
+    lo, hi = (f"{v:g}" for v in span)
+    return f"about {lo} h" if lo == hi else f"about {lo}-{hi} h"
+
+
+def _serves(endpoint: dict[str, Any], hub: str) -> bool:
+    if endpoint["country"]:
+        airport = _airport(hub)
+        return bool(airport) and airport["country"] == endpoint["country"]
+    return hub in endpoint["iata"]
+
+
+def _nonstop_span(route: dict[str, Any]) -> tuple[float, float] | None:
+    pairs = [(o, d) for o in route["origin"]["iata"] for d in route["dest"]["iata"] if o != d]
+    return _span([_flight_hours(o, d) for o, d in pairs]) if pairs else None
+
+
+def _airline_routing(route: dict[str, Any], hubs: list[str]) -> dict[str, Any]:
+    """Can a hub carrier fly this route nonstop, or must it connect at its hub?"""
+    origin, dest = route["origin"], route["dest"]
+    if any(_serves(origin, h) or _serves(dest, h) for h in hubs):
+        return {"nonstop": True}
+    hub = hubs[0]
+    totals = [
+        _flight_hours(o, hub) + _flight_hours(hub, d) + _CONNECTION_H
+        for o in origin["iata"] for d in dest["iata"]
+    ]
+    city = (_airport(hub) or {}).get("city", hub)
+    return {"nonstop": False, "hub": f"{city} ({hub})", "total": _span(totals)}
+
+
+def _city_label(code: str) -> str:
+    airport = _airport(code) or {}
+    return f"{airport.get('city', code)} ({code})"
+
+
+def _route_facts(origin: str, destination: str, search_text: str) -> dict[str, Any]:
+    search_text = _plain(search_text)
+    route = {"origin": _endpoint(origin), "dest": _endpoint(destination), "text": ""}
+    if not route["origin"]["iata"] or not route["dest"]["iata"]:
+        route["text"] = (
+            "Route facts: the departure or arrival airport is unknown, so no flight "
+            "time can be computed. Do not state flight times or call flights nonstop."
+        )
+        return route
+
+    dest_name = route["dest"]["place"]
+    per_origin = []
+    for o in route["origin"]["iata"][:6]:
+        span = _span([_flight_hours(o, d) for d in route["dest"]["iata"] if d != o] or [0])
+        per_origin.append(f"{_city_label(o)} {_fmt_span(span)}")
+    lines = [
+        "Route facts (computed from airport locations - use these, not memory):",
+        f"- Nonstop flight time to {dest_name}: " + "; ".join(per_origin)
+        + ". Estimates, +/- 1 h depending on direction and winds.",
+    ]
+    for label, rx, hubs in _HUB_AIRLINES:
+        if not rx.search(search_text):
+            continue
+        routing = _airline_routing(route, hubs)
+        if routing["nonstop"]:
+            lines.append(f"- {label}: its hub is on this route, so it may fly nonstop.")
+        else:
+            lines.append(
+                f"- {label}: NOT nonstop on this route. It connects in "
+                f"{routing['hub']}: {_fmt_span(routing['total'])} in total "
+                "including a ~2 h connection."
+            )
+    lines.append(
+        "- Any other airline: do not call it nonstop or direct unless a search "
+        "result says so."
+    )
+    route["text"] = "\n".join(lines)
+    return route
+
+
+FLIGHT_AGENT_PROMPT = """
 User Query:
 {query}
 
-Airport Information:
-{airport_data}
+Departure airports (offline airport database):
+{origin_airports}
 
-Airline Information:
-{airline_data}
+Arrival airports (offline airport database):
+{destination_airports}
 
-Generate:
-1. Likely departure airport
-2. Likely arrival airport
-3. Airlines serving this route
-4. Typical flight duration
-5. Known data limitations or route coverage notes
-6. Booking advice
+{route_facts}
 
-Return concise travel guidance. If live AviationStack data is unavailable or incomplete, clearly say that exact route schedules, fares, and live availability cannot be confirmed, and do not invent price estimates.
+Web search results about this route (not live prices):
+{fare_results}
+
+Write short flight notes, under 200 words:
+1. Departure and arrival airports.
+2. Airlines on this route: only airlines named in the search results above.
+3. Flight time and routing: use ONLY the route facts above. Never call an
+   airline nonstop or direct when the route facts say it connects.
+4. Indicative fares: ONLY figures that appear in the search results. Keep each
+   fare's exact departure city, airline and dates as the source gives them, then
+   the source site in brackets, labelled "indicative, not live".
+   If no fare appears in the results, write exactly:
+   "No sourced fare found - check live fares on Google Flights or Skyscanner."
+5. One or two booking tips.
+Never estimate or invent a fare or a flight time.
 """
 
 
 def flight_agent(state: TravelState):
-    print("\nINSIDE FLIGHT AGENT\n")
     query = state["user_query"]
+    origin = _constraint(state, "origin")
+    destination, extra_calls = _resolve_destination(state)
+    arrival_city = _constraint(state, "weather_city") or destination
+
+    if not destination:
+        return {
+            "flight_results": (
+                "No destination was given, so no route could be looked up. "
+                "Ask the traveller where they want to fly to."
+            ),
+            "flight_sources": "",
+            "messages": [AIMessage(content="Flight agent: no destination given.")],
+            "llm_calls": extra_calls,
+        }
+
+    fare_results = ""
+    try:
+        month = datetime.date.today().strftime("%B %Y")
+        fare_query = (
+            f"flight ticket price {origin or 'cheapest'} to {arrival_city} "
+            f"economy round trip airlines {month}"
+        )
+        fare_results = _clean_search_results(
+            asyncio.run(tavily_mcp_search(fare_query)),
+            max_results=4,
+            snippet_chars=350,
+        )
+    except Exception as exc:
+        print(f"FLIGHT AGENT SEARCH ERROR: {type(exc).__name__}: {exc}", flush=True)
+
+    route = _route_facts(origin, arrival_city, fare_results)
+    prompt = FLIGHT_AGENT_PROMPT.format(
+        query=query,
+        origin_airports=_describe_airports(origin),
+        destination_airports=_describe_airports(arrival_city),
+        route_facts=route["text"],
+        fare_results=fare_results or "No search results available.",
+    )
 
     try:
-        airports = asyncio.run(aviation_mcp_call("list_airports"))
-        airlines = asyncio.run(aviation_mcp_call("list_airlines"))
-
-        print("\nAIRPORTS:", airports)
-        print("\nAIRLINES:", airlines)
-
-        prompt = FLIGHT_AGENT_PROMPT.format(
-            query=query,
-            airport_data=str(airports)[:3000],
-            airline_data=str(airlines)[:3000],
+        flight_data = _invoke(
+            "You are a careful flight researcher. You never invent prices.",
+            prompt,
+            MAX_TOKENS["flight"],
         )
-
-        response = llm.invoke(
-            [
-                SystemMessage(content="You are an expert travel flight planner."),
-                HumanMessage(content=prompt),
-            ]
-        )
-        flight_data = response.content
+        extra_calls += 1
     except Exception as exc:
+        print(f"FLIGHT AGENT LLM ERROR: {type(exc).__name__}: {exc}", flush=True)
         flight_data = (
-            "Live AviationStack flight search is unavailable in this environment. "
-            "Exact flight schedules, airline availability, and live prices cannot be confirmed. "
-            "No ticket prices or approximate flight fare range should be invented."
+            "Flight research is unavailable right now. "
+            "No sourced fare found - check live fares on Google Flights or Skyscanner."
         )
 
     return {
         "flight_results": flight_data,
-        "messages": [AIMessage(content="Flight recommendations generated")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "flight_sources": fare_results,
+        "route_facts": route,
+        "messages": [AIMessage(content="Flight research completed.")],
+        "llm_calls": extra_calls,
     }
 
 
 # =========================
 # Hotel Agent - original behavior kept
 # =========================
+def _clean_search_results(raw: str, max_results: int = 5, snippet_chars: int = 450) -> str:
+    """
+    Turn Tavily's raw JSON into short "title (url): snippet" lines.
+
+    The raw payload carries a lot of empty fields and long page dumps that
+    only burn tokens in every downstream prompt.
+    """
+    try:
+        data = json.loads(raw)
+        results = data.get("results", []) if isinstance(data, dict) else []
+    except (TypeError, ValueError):
+        return _truncate(raw, 2500)
+
+    lines = []
+    for item in results[:max_results]:
+        if not isinstance(item, dict):
+            continue
+        snippet = " ".join(str(item.get("content", "")).split())[:snippet_chars]
+        lines.append(f"- {item.get('title', 'Untitled')} ({item.get('url', '')}): {snippet}")
+
+    return "\n".join(lines) if lines else _truncate(raw, 2500)
+
+
 def hotel_agent(state: TravelState):
+    destination, extra_calls = _resolve_destination(state)
+    budget = _constraint(state, "budget")
+    words: list[str] = []
+    for part in (
+        _constraint(state, "travel_style"),
+        f"budget {budget}" if budget else "",
+    ):
+        for word in part.split():
+            # Avoid queries like "budget budget budget".
+            if word.lower() not in (w.lower() for w in words):
+                words.append(word)
+    details = " ".join(words)
     query = (
-        f"Best hotels for "
-        f"{state['user_query']}"
+        f"Best hotels and areas to stay in {destination} {details}".strip()
+        if destination
+        else f"Best hotels for {state['user_query']}"
     )
 
     try:
-        hotel_results = asyncio.run(
-            tavily_mcp_search(query)
+        hotel_results = _clean_search_results(
+            asyncio.run(
+                tavily_mcp_search(query)
+            )
         )
 
     except Exception as exc:
@@ -392,7 +925,7 @@ def hotel_agent(state: TravelState):
             )
         ],
         "llm_calls": (
-            state.get("llm_calls", 0) + 1
+            extra_calls
         ),
     }
 
@@ -400,12 +933,24 @@ def hotel_agent(state: TravelState):
 # =========================
 # Weather Agent - original behavior kept
 # =========================
+def _compact_json(text: str) -> str:
+    """Re-serialise pretty-printed JSON without whitespace (saves tokens)."""
+    try:
+        return json.dumps(json.loads(text), separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(text)
+
+
 def weather_agent(state: TravelState):
-    city = extract_destination(
-        state["user_query"]
-    )
+    extra_calls = 0
+    city = _constraint(state, "weather_city")
+    if not city:
+        city, extra_calls = _resolve_destination(state)
 
     try:
+        if not city:
+            raise ValueError("No destination city could be determined.")
+
         weather_data = asyncio.run(
             weather_mcp_search(city)
         )
@@ -414,13 +959,10 @@ def weather_agent(state: TravelState):
             forecast_mcp_search(city)
         )
 
-        weather_results = f"""
-Current Weather:
-{weather_data}
-
-Forecast:
-{forecast_data}
-"""
+        weather_results = (
+            f"Current Weather: {_compact_json(weather_data)}\n"
+            f"Forecast: {_compact_json(forecast_data)}"
+        )
 
     except Exception as exc:
         print(
@@ -430,7 +972,7 @@ Forecast:
         )
 
         weather_results = (
-            f"Live weather information for {city} "
+            f"Live weather information for {city or 'the destination'} "
             "is temporarily unavailable. Give general "
             "seasonal guidance and advise the traveler "
             "to verify the forecast before departure."
@@ -443,6 +985,72 @@ Forecast:
                 content="Weather information processed."
             )
         ],
+        "llm_calls": extra_calls,
+    }
+
+
+# =========================
+# Facts Agent - sourced exchange rate + visa rules (no LLM call)
+# =========================
+# An LLM cannot fact-check claims that changed after its training cutoff
+# (airline mergers, new visa-free schemes, exchange rates), so the planner is
+# given sourced facts up front instead.
+def _valid_currency(code: str) -> str:
+    code = (code or "").strip().upper()
+    return code if len(code) == 3 and pycountry.currencies.get(alpha_3=code) else ""
+
+
+def _exchange_rate_line(home: str, dest: str) -> str:
+    if not home or not dest or home == dest:
+        return ""
+    response = requests.get(f"https://open.er-api.com/v6/latest/{home}", timeout=10)
+    response.raise_for_status()
+    data = response.json()
+    rate = (data.get("rates") or {}).get(dest)
+    if data.get("result") != "success" or not rate:
+        return ""
+    updated = str(data.get("time_last_update_utc", ""))[:16]
+    return (
+        f"Exchange rate ({updated}, source: open.er-api.com): "
+        f"1 {home} = {rate:.4f} {dest}; 1 {dest} = {1 / rate:.2f} {home}."
+    )
+
+
+def facts_agent(state: TravelState):
+    facts: list[str] = []
+    home = _valid_currency(_constraint(state, "home_currency"))
+    dest_currency = _valid_currency(_constraint(state, "destination_currency"))
+    destination, extra_calls = _resolve_destination(state)
+    origin = _constraint(state, "origin")
+
+    try:
+        rate_line = _exchange_rate_line(home, dest_currency)
+        if rate_line:
+            facts.append(rate_line)
+    except Exception as exc:
+        print(f"FACTS AGENT RATE ERROR: {type(exc).__name__}: {exc}", flush=True)
+
+    if destination:
+        try:
+            who = f"{origin} passport holders" if origin else "tourists"
+            visa_query = (
+                f"visa requirements for {who} travelling to {destination} "
+                f"{datetime.date.today().year} official"
+            )
+            visa_results = _clean_search_results(
+                asyncio.run(tavily_mcp_search(visa_query)),
+                max_results=3,
+                snippet_chars=400,
+            )
+            if visa_results:
+                facts.append("Visa sources (web search, verify on the official site):\n" + visa_results)
+        except Exception as exc:
+            print(f"FACTS AGENT VISA ERROR: {type(exc).__name__}: {exc}", flush=True)
+
+    return {
+        "travel_facts": "\n".join(facts) or "No verified facts could be retrieved.",
+        "messages": [AIMessage(content="Exchange rate and visa facts gathered.")],
+        "llm_calls": extra_calls,
     }
 
 
@@ -468,26 +1076,37 @@ Hotel Results:
 Weather Results:
 {state.get('weather_results', '')}
 
+Verified Facts:
+{_truncate(state.get('travel_facts', ''), 1500)}
+
 Return:
 1. Estimated cost categories
 2. Budget risk areas
 3. Money-saving suggestions
 4. Overall feasibility
 
-If live flight price data is unavailable, say that exact flight prices are unavailable and offer only non-price planning guidance. Do not create approximate fare ranges or India-to-Japan cost bands.
+Give clearly labelled rough estimates for accommodation, food, local transport
+and activities, and compare the total with the user's stated budget.
+Rules:
+- Show amounts in the traveller's home currency; convert with the exchange
+  rate in Verified Facts only.
+- Flights: use only a fare quoted in Flight Results with its source. If there
+  is none, write "Flights: check live fares" and give the total EXCLUDING
+  flights. Never estimate a fare or fare range yourself.
+
+Be concise: one compact table plus short bullet points, under 300 words.
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(content="You are a practical travel budget analyst."),
-            HumanMessage(content=prompt),
-        ]
+    budget_text = _invoke(
+        "You are a practical travel budget analyst.",
+        prompt,
+        MAX_TOKENS["budget"],
     )
 
     return {
-        "budget_results": response.content,
+        "budget_results": budget_text,
         "messages": [AIMessage(content="Budget assessment generated.")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "llm_calls": 1,
     }
 
 
@@ -495,49 +1114,313 @@ If live flight price data is unavailable, say that exact flight prices are unava
 # Itinerary Agent - original behavior extended with selected results
 # =========================
 def itinerary_agent(state: TravelState):
+    feedback = (state.get("human_feedback") or "").strip()
+    previous_draft = state.get("itinerary", "")
+    is_revision = bool(feedback and previous_draft)
+    rerun = set(state.get("selected_agents", []))
+
+    # On a revision only the results of re-run agents are sent: the previous
+    # draft already contains the rest, and resending everything would push
+    # the prompt past the per-request token limit.
+    scale = 0.6 if is_revision else 1.0
+    sections: list[str] = []
+
+    def add(title: str, key: str, agent: str, limit: int) -> None:
+        value = state.get(key)
+        if value and (not is_revision or agent in rerun):
+            sections.append(f"{title}:\n{_truncate(value, int(limit * scale))}")
+
+    route_text = (state.get("route_facts") or {}).get("text", "")
+    if route_text:
+        sections.append(route_text)
+    add("Flight Results", "flight_results", "flight_agent", 2000)
+    add("Hotel Results", "hotel_results", "hotel_agent", 2500)
+    add("Weather Results", "weather_results", "weather_agent", 1000)
+    if state.get("travel_facts"):
+        sections.append(f"Verified Facts:\n{_truncate(state['travel_facts'], 1500)}")
+    add("Budget Results", "budget_results", "budget_agent", 2500)
+
+    revision_section = ""
+    if is_revision:
+        revision_section = f"""
+This is a REVISION. The human reviewer rejected the previous draft.
+
+Reviewer Feedback (apply it carefully):
+{feedback}
+
+Previous Draft:
+{previous_draft}
+
+Updated specialist results (only for what changed) are below.
+"""
+
+    home = _constraint(state, "home_currency") or "the traveller's home currency"
+    results = "\n\n".join(sections)
     prompt = f"""
 Create a complete travel itinerary.
-
+{revision_section}
 User Query:
 {state['user_query']}
 
 Trip Constraints:
 {state.get('trip_constraints', {})}
 
-Flight Results:
-{state.get('flight_results', '')}
-
-Hotel Results:
-{state.get('hotel_results', '')}
-
-Weather Results:
-{state.get('weather_results', '')}
-
-Budget Results:
-{state.get('budget_results', '')}
+{results}
 
 Make the itinerary practical, budget-aware, and easy to follow.
 Create a clear draft that is ready for human review.
+Keep it under 800 words: a short summary, a day-by-day plan, where to stay,
+and a compact budget table. Only include weather advice if weather results
+are provided.
+
+Accuracy rules:
+- Show prices in {home}. Convert only with the exchange rate in Verified Facts.
+- Visa: state requirements only from the visa sources in Verified Facts, name
+  the source, and tell the traveller to confirm on the official government
+  site. If there is no visa source, say visa rules must be checked.
+- Flight prices: only quote fares that appear in Flight Results with a source.
+  Otherwise write "check live fares" and give the budget total excluding flights.
+- Keep each quoted fare's departure city, airline and dates exactly as in
+  Flight Results. If that city is not the one the plan departs from, label it,
+  e.g. "example fare from Chennai". Fare dates are examples only: the trip's
+  dates follow the requested length. Never turn a fare into one-way or
+  round-trip, or multiply it, unless the source says so.
+- Flight times and nonstop vs connecting: only as given in the Route facts.
+- Airlines: only name airlines mentioned in Flight Results.
+- End with a short "Sources" list of the URLs you relied on.
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(content="You are an expert travel planner."),
-            HumanMessage(content=prompt),
-        ]
+    itinerary_text = _invoke(
+        "You are an expert travel planner.",
+        prompt,
+        MAX_TOKENS["itinerary"],
     )
+
+    flight_text = f"{state.get('flight_sources', '')}\n{state.get('flight_results', '')}"
+    unsourced = _unsourced_fare_lines(itinerary_text, flight_text)
+    issues = _flight_issues(itinerary_text, state.get("route_facts") or {}, flight_text)
 
     approval_request = (
-        "Please review the generated draft itinerary. Approve it to create the "
+        "Please review the revised draft itinerary. Approve it to create the "
+        "final polished plan, or provide more feedback for another revision."
+        if is_revision
+        else "Please review the generated draft itinerary. Approve it to create the "
         "final polished plan, or provide feedback for revision."
     )
+    if unsourced:
+        approval_request += (
+            "\n\nFact check: these flight prices do not come from any source and "
+            "will be replaced with \"check live fares\" in the final plan:\n- "
+            + "\n- ".join(unsourced)
+        )
+    if issues:
+        approval_request += (
+            "\n\nFact check: these flight details are wrong and will be corrected "
+            "in the final plan:\n- " + "\n- ".join(issues)
+        )
 
     return {
-        "itinerary": response.content,
+        "itinerary": itinerary_text,
+        "unsourced_fares": unsourced,
+        "flight_issues": issues,
         "approval_request": approval_request,
         "messages": [AIMessage(content="Draft itinerary created for human review.")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "llm_calls": 1,
     }
+
+
+# =========================
+# Fare fact check (deterministic)
+# =========================
+_MONEY = re.compile(
+    r"(?:₹|rs\.?|inr|usd|us\$|\$|aed|¥|jpy|thb|฿|€|eur|£|gbp)\s?(\d[\d,.\u202f\u00a0 ]*\d|\d)\s?(k|lakh)?"
+    r"|(\d[\d,.\u202f\u00a0 ]*\d|\d)\s?(k|lakh)?\s?(?:inr|usd|aed|jpy|thb|eur|gbp|rupees)",
+    re.I,
+)
+# Words that mean "the price of a flight" (bare "flight" is too broad: it
+# appears next to metro passes, visa fees and day plans).
+_FARE_WORDS = re.compile(
+    r"\bfares?\b|airfares?|air ?tickets?|flight (?:cost|price|ticket)s?|"
+    r"round[- ]trip|return flights?|\bflights?\b(?=\s*[|:])",
+    re.I,
+)
+_EXCLUDING = re.compile(r"excl|without flight|not includ|before flight", re.I)
+# A price only counts as a fare if it sits right after the fare word.
+_FARE_WINDOW = 30
+
+
+# The models write "Korean\u202fAir" and "round\u2011trip": normalise unusual
+# spaces and hyphens before any pattern matching.
+_ODD_SPACES = str.maketrans({c: " " for c in "\u00a0\u2007\u2009\u200a\u202f"})
+_ODD_DASHES = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2014"})
+
+
+def _plain(text: str) -> str:
+    return (text or "").translate(_ODD_SPACES).translate(_ODD_DASHES)
+
+
+# Bare numbers in a fare table cell ("| Flights | 76,614 |"): comma-grouped
+# (incl. lakh style 1,25,114) or 5+ digits, so years like 2026 are ignored.
+_BARE_AMOUNT = re.compile(r"(?<![\d.])(\d{1,3}(?:,\d{2,3})+|\d{5,})(?![\d.])")
+
+
+def _bare_amounts(text: str) -> set[int]:
+    return {int(m.group(1).replace(",", "")) for m in _BARE_AMOUNT.finditer(text)}
+
+
+def _amounts(text: str) -> set[int]:
+    values = set()
+    for m in _MONEY.finditer(text):
+        number = m.group(1) or m.group(3) or ""
+        suffix = (m.group(2) or m.group(4) or "").lower()
+        digits = re.sub(r"[^\d.]", "", number.replace(",", ""))
+        try:
+            value = float(digits)
+        except ValueError:
+            continue
+        value *= {"k": 1_000, "lakh": 100_000}.get(suffix, 1)
+        values.add(int(round(value)))
+    return values
+
+
+def _unsourced_fare_lines(draft: str, sources: str) -> list[str]:
+    """Lines quoting a flight price that does not appear in any source."""
+    sources, draft = _plain(sources), _plain(draft)
+    sourced = _amounts(sources) | _bare_amounts(sources)
+    flagged = []
+    for line in draft.splitlines():
+        if _EXCLUDING.search(line):
+            continue
+        cells = [c for c in line.split("|") if c.strip()]
+        is_fare_row = line.lstrip().startswith("|") and cells and _FARE_WORDS.search(cells[0])
+        for match in _FARE_WORDS.finditer(line):
+            # Table row about a fare: check the whole row; otherwise only the
+            # text right after the fare word.
+            window = line if is_fare_row else line[match.end(): match.end() + _FARE_WINDOW]
+            found = _amounts(window) | (_bare_amounts(window) if is_fare_row else set())
+            if any(a not in sourced for a in found if a >= 1000):
+                flagged.append(" ".join(line.split())[:160])
+                break
+    return flagged[:6]
+
+
+_NONSTOP = re.compile(r"\bnon[- ]?stops?\b|\bdirect\b", re.I)
+_NEGATED_NONSTOP = re.compile(r"\b(?:no|not|isn't|without|rarely)\s+(?:a\s+|any\s+)?(?:direct|non[- ]?stop)", re.I)
+_FLIGHTISH = re.compile(r"\bfl(?:y|ies|ight|ights|own)\b|airline|airways|✈", re.I)
+_DURATION = re.compile(
+    r"(\d{1,2}(?:\.\d)?)\s*(?:h|hr|hrs|hours?)\b(?:\s*(\d{1,2})\s*(?:m|min|mins|minutes)\b)?",
+    re.I,
+)
+
+
+_STOPOVER = re.compile(r"stop|connect|layover|via|transit", re.I)
+
+
+def _nearest_duration(line: str, keyword: re.Match) -> re.Match | None:
+    """The flight time closest to "nonstop"/"direct", ignoring one-stop times."""
+    window_start = max(0, keyword.start() - 25)
+    best, best_gap = None, None
+    for d in _DURATION.finditer(line, window_start, keyword.end() + 40):
+        if _STOPOVER.search(line[d.end(): d.end() + 20]):
+            continue  # "6-9 h with one stop"
+        gap = keyword.start() - d.end() if d.end() <= keyword.start() else d.start() - keyword.end()
+        if best_gap is None or gap < best_gap:
+            best, best_gap = d, gap
+    return best
+
+
+def _origin_cities(route: dict[str, Any]) -> dict[str, str]:
+    """Spelling -> city, for every international airport of the origin country."""
+    codes = route["origin"]["iata"]
+    country = route["origin"]["country"] or (_airport(codes[0]) or {}).get("country", "")
+    names: dict[str, str] = {}
+    for a in (_AIRPORTS or {}).values():
+        if a["country"] != country or not a["iata"] or "international" not in a["name"].lower():
+            continue
+        city = a["city"].lower()
+        for spelling in [city, *_CITY_ALIASES.get(city, [])]:
+            names[spelling] = city
+        names[a["iata"].lower()] = city
+    return names
+
+
+def _cities_in(text: str, names: dict[str, str]) -> set[str]:
+    low = text.lower()
+    return {city for spelling, city in names.items() if re.search(rf"\b{re.escape(spelling)}\b", low)}
+
+
+def _short(line: str) -> str:
+    return " ".join(line.replace("|", " ").replace("*", "").split())[:120]
+
+
+def _flight_issues(draft: str, route: dict[str, Any], sources: str) -> list[str]:
+    """Nonstop claims, flight times and fare routes that contradict the facts."""
+    if not route or not route.get("origin", {}).get("iata") or not route.get("dest", {}).get("iata"):
+        return []
+    issues: list[str] = []
+    span = _nonstop_span(route)
+    names = _origin_cities(route)
+    draft, sources = _plain(draft), _plain(sources)
+    source_lines = [l for l in sources.splitlines() if l.strip()]
+
+    for line in draft.splitlines():
+        # A connecting airline shown with a nonstop-length flight time
+        # ("Flight MAA -> DXB (Etihad, 3 h)") even without the word "nonstop".
+        if _FLIGHTISH.search(line) and not _STOPOVER.search(line):
+            for label, rx, hubs in _HUB_AIRLINES:
+                if not rx.search(line):
+                    continue
+                routing = _airline_routing(route, hubs)
+                d = _DURATION.search(line)
+                if not routing["nonstop"] and d and not _NONSTOP.search(line):
+                    hours = float(d.group(1)) + int(d.group(2) or 0) / 60
+                    if 1 <= hours < routing["total"][0] * 0.75:
+                        issues.append(
+                            f'"{_short(line)}": {label} is not nonstop on this route. '
+                            f"Fix: delete this flight's time and any \"nonstop\"/\"direct\" "
+                            f"and write instead: \"{label} via {routing['hub']}, "
+                            f"{_fmt_span(routing['total'])} in total\"."
+                        )
+        m = _NONSTOP.search(line)
+        if m and not _NEGATED_NONSTOP.search(line):
+            airlines = [(label, hubs) for label, rx, hubs in _HUB_AIRLINES if rx.search(line)]
+            if airlines or _FLIGHTISH.search(line):
+                for label, hubs in airlines:
+                    routing = _airline_routing(route, hubs)
+                    if not routing["nonstop"]:
+                        issues.append(
+                            f'"{_short(line)}": {label} is not nonstop on this route. '
+                            f"Fix: delete this flight's time and any \"nonstop\"/\"direct\" "
+                            f"and write instead: \"{label} via {routing['hub']}, "
+                            f"{_fmt_span(routing['total'])} in total\"."
+                        )
+                # A flight time stated right next to "nonstop"/"direct".
+                near = _nearest_duration(line, m)
+                if near and span and not any(not _airline_routing(route, h)["nonstop"] for _, h in airlines):
+                    hours = float(near.group(1)) + int(near.group(2) or 0) / 60
+                    lo, hi = span
+                    if hours < lo * 0.75 or hours > hi * 1.25 + 0.5:
+                        issues.append(
+                            f'"{_short(line)}": wrong flight time. '
+                            f"Fix: a nonstop flight takes {_fmt_span(span)}, "
+                            f"not {near.group(0).strip()}."
+                        )
+
+        # A sourced fare moved to another departure city.
+        if _FARE_WORDS.search(line) or line.lstrip().startswith("|"):
+            line_cities = _cities_in(line, names)
+            for amount in (a for a in _amounts(line) if a >= 1000):
+                found = [l for l in source_lines if amount in _amounts(l)]
+                src_cities = set().union(*(_cities_in(l, names) for l in found)) if found else set()
+                if line_cities and src_cities and not (line_cities & src_cities):
+                    src = ", ".join(sorted(c.title() for c in src_cities))
+                    issues.append(
+                        f'"{_short(line)}": the source gives {amount:,} as the fare from '
+                        f"{src}, not from {', '.join(sorted(c.title() for c in line_cities))}. "
+                        f'Fix: label it "example fare from {src}" wherever it appears.'
+                    )
+    # Same problem repeated in several rows: report each once.
+    return list(dict.fromkeys(issues))[:6]
 
 
 # =========================
@@ -547,6 +1430,7 @@ def human_approval_agent(state: TravelState):
     # Do not wrap interrupt() in try/except. LangGraph uses it to pause execution.
     review = interrupt(
         {
+            "type": "approval",
             "question": "Do you approve this itinerary?",
             "draft_itinerary": state.get("itinerary", ""),
             "approval_request": state.get("approval_request", ""),
@@ -572,19 +1456,49 @@ def human_approval_agent(state: TravelState):
 # =========================
 # Final Response Agent - original format kept, HITL feedback added
 # =========================
-def final_agent(state: TravelState):
-    if state.get("approved", False):
-        review_instruction = (
-            "The user approved the draft. Preserve its decisions while polishing it."
-        )
-    else:
-        review_instruction = f"""
-The user requested a revision. Apply this feedback carefully:
-{state.get('human_feedback', '') or 'Improve the draft before finalizing it.'}
-"""
+def _unsourced_instruction(state: TravelState) -> str:
+    lines = state.get("unsourced_fares") or []
+    if not lines:
+        return ""
+    joined = "\n  ".join(lines)
+    return (
+        "- These flight prices have no source. Silently replace each such price "
+        'with "check live fares" and show totals excluding flights:\n  '
+        + joined
+        + "\n"
+    )
 
+
+def _flight_issue_instruction(state: TravelState) -> str:
+    issues = state.get("flight_issues") or []
+    if not issues:
+        return ""
+    facts = (state.get("route_facts") or {}).get("text", "")
+    return (
+        "- These flight details are wrong. Apply each \"Fix\" everywhere the "
+        "detail appears (summary, tables, day plan and Sources), silently:\n  "
+        + "\n  ".join(issues)
+        + "\n"
+        + facts
+        + "\n"
+    )
+
+
+def final_agent(state: TravelState):
+    # final_agent only runs after the human approved the draft.
+    review_instruction = (
+        "The user approved the draft. Preserve its decisions while polishing it."
+    )
+    if state.get("human_feedback"):
+        review_instruction += (
+            "\nOptional notes from the reviewer: " + state["human_feedback"]
+        )
+
+    # Only the approved draft goes in: it already integrates every specialist
+    # result. Re-sending the raw results pushed this prompt past Groq's
+    # per-request token limit (413) right after the user clicked Approve.
     final_prompt = f"""
-Generate the final travel response for the user.
+Polish the approved travel plan below into the final answer for the user.
 
 Human Review:
 {review_instruction}
@@ -592,68 +1506,122 @@ Human Review:
 User Request:
 {state['user_query']}
 
-Supervisor Constraints:
-{state.get('trip_constraints', {})}
-
-Flights:
-{state.get('flight_results', '')}
-
-Hotels:
-{state.get('hotel_results', '')}
-
-Weather:
-{state.get('weather_results', '')}
-
-Budget Analysis:
-{state.get('budget_results', '')}
-
-Draft Itinerary:
+Approved Draft:
 {state.get('itinerary', '')}
 
-Format the final answer beautifully using these sections:
+Format it with these sections, skipping any the draft has no information for:
 1. Trip Summary
 2. Flight Information
 3. Hotel Suggestions
 4. Weather Information
 5. Day-by-Day Itinerary
 6. Estimated Budget
-7. Final Recommendations
+7. Visa & Entry
+8. Final Recommendations
+9. Sources
 
 Important:
+- Keep every decision, place and figure from the approved draft. Do not add
+  new facts, prices or recommendations that are not in the draft.
+- Keep every sourced fare in the draft with its departure city, airline and
+  source. Write "check live fares" only where the draft gives no price. The
+  body and the Sources list must agree.
+{_unsourced_instruction(state)}{_flight_issue_instruction(state)}- Keep the draft's "Sources" list at the end.
+- Write directly to the traveller. Never mention the draft, the reviewer,
+  these instructions, or that anything was replaced or kept.
 - Be clear and practical.
-- If flight_results say live prices or live AviationStack data are unavailable, state that exact flight data is unavailable and do not fabricate airline pricing, route prices, or estimated fares.
-- Include weather-based travel advice.
-- Keep the response useful for real travel planning.
-- Incorporate the human feedback when revision was requested.
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(
-                content="You are a professional AI travel booking assistant."
-            ),
-            HumanMessage(content=final_prompt),
-        ]
-    )
+    try:
+        final_text = _invoke(
+            "You are a professional AI travel booking assistant.",
+            final_prompt,
+            MAX_TOKENS["final"],
+        )
+        calls = 1
+    except Exception as exc:
+        # Never lose the plan the user just approved: fall back to the draft.
+        print(f"FINAL AGENT ERROR, returning approved draft: {type(exc).__name__}: {exc}")
+        final_text = state.get("itinerary", "")
+        calls = 0
 
     return {
-        "final_response": response.content,
-        "messages": [response],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "final_response": final_text,
+        "messages": [AIMessage(content=final_text)],
+        "llm_calls": calls,
+    }
+
+
+# =========================
+# Revision Planner - re-plan after the human rejects a draft
+# =========================
+def revision_planner_agent(state: TravelState):
+    feedback = state.get("human_feedback", "")
+    constraints = dict(state.get("trip_constraints") or _empty_constraints())
+
+    prompt = f"""
+A human reviewer rejected a draft travel plan and gave feedback.
+Decide which specialist agents must run again, and update the trip constraints.
+
+Original request: {state['user_query']}
+Current constraints (JSON): {json.dumps(constraints, ensure_ascii=False)}
+Reviewer feedback: {feedback}
+
+Agents that can be re-run:
+- flight_agent: origin, destination, dates or airline preferences changed
+- hotel_agent: accommodation wishes changed (cheaper, area, style, nights)
+- weather_agent: destination city or dates changed
+- facts_agent: destination, origin or currency changed (visa, exchange rate)
+- budget_agent: anything that changes cost or the budget limit
+
+Only re-run agents whose results are affected. Changes to the day plan alone
+(add a rest day, reorder sights) need no re-run.
+
+Return strict JSON only:
+{{
+  "rerun_agents": [],
+  "trip_constraints": {json.dumps(constraints, ensure_ascii=False)},
+  "reasoning": ""
+}}
+"""
+
+    try:
+        parsed = _json_from_llm(
+            _llm_text(
+                "You plan revisions for a travel multi-agent system. Return strict JSON only.",
+                prompt,
+            )
+        )
+        requested = parsed.get("rerun_agents", [])
+        new_constraints = parsed.get("trip_constraints")
+        if isinstance(new_constraints, dict):
+            constraints.update(new_constraints)
+        reasoning = str(parsed.get("reasoning", "")).strip()
+    except Exception as exc:
+        print(f"Revision planner fallback used: {exc}")
+        requested = ["budget_agent"]
+        reasoning = "Revision planner failed; re-running the budget check only."
+
+    selected = [
+        a for a in AGENT_ORDER
+        if (a in requested and a in KNOWN_AGENTS) or a == "itinerary_agent"
+    ]
+    return {
+        "selected_agents": selected,
+        "trip_constraints": constraints,
+        "supervisor_reasoning": f"Revision: {reasoning}",
+        "messages": [AIMessage(content="Revision plan created.")],
+        "llm_calls": 1,
     }
 
 
 # =========================
 # Dynamic Supervisor Routing
 # =========================
-ROUTE_MAP = {
-    "guardrail_blocked": "guardrail_blocked",
-    "flight_agent": "flight_agent",
-    "hotel_agent": "hotel_agent",
-    "weather_agent": "weather_agent",
-    "budget_agent": "budget_agent",
-    "itinerary_agent": "itinerary_agent",
-}
+# The research agents only read the request and constraints, so they run in
+# parallel (one LangGraph superstep). Budget needs their results, and the
+# itinerary needs everything, so those two run after them, in that order.
+RESEARCH_AGENTS = ["flight_agent", "hotel_agent", "weather_agent", "facts_agent"]
 
 
 def _selected_agents(state: TravelState) -> list[str]:
@@ -661,26 +1629,31 @@ def _selected_agents(state: TravelState) -> list[str]:
     return [agent for agent in AGENT_ORDER if agent in selected]
 
 
-def route_from_supervisor(state: TravelState) -> str:
+def _after_research(state: TravelState) -> str:
+    return "budget_agent" if "budget_agent" in _selected_agents(state) else "itinerary_agent"
+
+
+def route_from_supervisor(state: TravelState) -> str | list[str]:
     if not state.get("guardrail_allowed", True):
         return "guardrail_blocked"
+    if state.get("clarification_question"):
+        return "clarify"
 
-    selected = _selected_agents(state)
-    return selected[0] if selected else "itinerary_agent"
+    research = [a for a in _selected_agents(state) if a in RESEARCH_AGENTS]
+    # A list fans out: every agent in it runs at the same time.
+    return research or _after_research(state)
 
 
-def route_after_agent(current_agent: str):
-    def route(state: TravelState) -> str:
-        selected = _selected_agents(state)
-        current_index = AGENT_ORDER.index(current_agent)
+def route_after_research(state: TravelState) -> str:
+    # Each parallel branch routes to the same next node, which LangGraph runs
+    # once after the whole superstep has finished.
+    return _after_research(state)
 
-        for next_agent in AGENT_ORDER[current_index + 1 :]:
-            if next_agent in selected:
-                return next_agent
 
-        return "itinerary_agent"
-
-    return route
+def route_after_human_approval(state: TravelState) -> str:
+    # Rejected drafts are re-planned (which agents to re-run), rewritten and
+    # reviewed again.
+    return "final_agent" if state.get("approved") else "revision_planner"
 
 
 # =========================
@@ -690,32 +1663,39 @@ graph = StateGraph(TravelState)
 
 graph.add_node("supervisor", supervisor_agent)
 graph.add_node("guardrail_blocked", guardrail_blocked_agent)
+graph.add_node("clarify", clarify_agent)
 graph.add_node("flight_agent", flight_agent)
 graph.add_node("hotel_agent", hotel_agent)
 graph.add_node("weather_agent", weather_agent)
+graph.add_node("facts_agent", facts_agent)
+graph.add_node("revision_planner", revision_planner_agent)
 graph.add_node("budget_agent", budget_agent)
 graph.add_node("itinerary_agent", itinerary_agent)
 graph.add_node("human_approval", human_approval_agent)
 graph.add_node("final_agent", final_agent)
 
+ROUTE_MAP = {
+    name: name
+    for name in ["guardrail_blocked", "clarify", *RESEARCH_AGENTS,
+                 "budget_agent", "itinerary_agent"]
+}
+AFTER_RESEARCH_MAP = {"budget_agent": "budget_agent", "itinerary_agent": "itinerary_agent"}
+
 graph.add_edge(START, "supervisor")
 graph.add_conditional_edges("supervisor", route_from_supervisor, ROUTE_MAP)
+graph.add_edge("clarify", "supervisor")
+graph.add_conditional_edges("revision_planner", route_from_supervisor, ROUTE_MAP)
 
-graph.add_conditional_edges(
-    "flight_agent", route_after_agent("flight_agent"), ROUTE_MAP
-)
-graph.add_conditional_edges(
-    "hotel_agent", route_after_agent("hotel_agent"), ROUTE_MAP
-)
-graph.add_conditional_edges(
-    "weather_agent", route_after_agent("weather_agent"), ROUTE_MAP
-)
-graph.add_conditional_edges(
-    "budget_agent", route_after_agent("budget_agent"), ROUTE_MAP
-)
+for _agent in RESEARCH_AGENTS:
+    graph.add_conditional_edges(_agent, route_after_research, AFTER_RESEARCH_MAP)
 
+graph.add_edge("budget_agent", "itinerary_agent")
 graph.add_edge("itinerary_agent", "human_approval")
-graph.add_edge("human_approval", "final_agent")
+graph.add_conditional_edges(
+    "human_approval",
+    route_after_human_approval,
+    {"final_agent": "final_agent", "revision_planner": "revision_planner"},
+)
 graph.add_edge("final_agent", END)
 graph.add_edge("guardrail_blocked", END)
 
@@ -723,12 +1703,22 @@ graph.add_edge("guardrail_blocked", END)
 # PostgreSQL Checkpointer - original persistence kept
 # =========================
 DATABASE_URL = get_database_url()
-_conn = psycopg.connect(
-    DATABASE_URL,
-    autocommit=True,
-    row_factory=dict_row,
+# A pool (instead of one long-lived connection) survives the server closing
+# idle connections, and is safe to share across FastAPI worker threads.
+_pool = ConnectionPool(
+    conninfo=DATABASE_URL,
+    min_size=1,
+    max_size=10,
+    kwargs={
+        "autocommit": True,
+        "row_factory": dict_row,
+        "prepare_threshold": 0,
+    },
+    # Validate each connection before handing it out; dead ones are replaced.
+    check=ConnectionPool.check_connection,
+    open=True,
 )
-checkpointer = PostgresSaver(_conn)
+checkpointer = PostgresSaver(_pool)
 checkpointer.setup()
 
 travel_graph = graph.compile(checkpointer=checkpointer)
@@ -756,27 +1746,37 @@ def _serialize_result(
     answer = result.get("final_response") or last_message
     interrupt_payload = _interrupt_payload(result)
 
-    if interrupt_payload:
+    if interrupt_payload and interrupt_payload.get("type") == "approval":
         answer = interrupt_payload.get("draft_itinerary") or result.get(
             "itinerary", ""
         )
 
+    pause = (interrupt_payload or {}).get("type")
+    question = interrupt_payload.get("question", "") if pause == "clarification" else ""
+    if question:
+        answer = question
+
     return {
         "thread_id": thread_id,
         "answer": answer,
-        "requires_approval": interrupt_payload is not None,
+        "requires_approval": pause == "approval",
+        "requires_clarification": pause == "clarification",
+        "clarification_question": question,
         "approval_request": (
             interrupt_payload.get("approval_request", "")
-            if interrupt_payload
+            if pause == "approval"
             else result.get("approval_request", "")
         ),
         "flight_results": result.get("flight_results", ""),
         "hotel_results": result.get("hotel_results", ""),
         "weather_results": result.get("weather_results", ""),
         "budget_results": result.get("budget_results", ""),
+        "travel_facts": result.get("travel_facts", ""),
+        "unsourced_fares": result.get("unsourced_fares", []),
+        "flight_issues": result.get("flight_issues", []),
         "itinerary": (
             interrupt_payload.get("draft_itinerary", "")
-            if interrupt_payload
+            if pause == "approval"
             else result.get("itinerary", "")
         ),
         "selected_agents": result.get("selected_agents", []),
@@ -790,10 +1790,44 @@ def _serialize_result(
     }
 
 
-def run_travel_agent(user_input: str, thread_id: str | None = None):
-    """Start a new travel-planning run and pause at human approval."""
+class NoPendingApprovalError(LookupError):
+    """Raised when a resume is requested for a thread that is not paused."""
+
+
+class NoPendingQuestionError(LookupError):
+    """Raised when an answer is sent for a thread that asked no question."""
+
+
+def _pending_pause(config: dict[str, Any]) -> str | None:
+    """Return the type of the interrupt the thread is paused at, if any."""
+    interrupts = travel_graph.get_state(config).interrupts
+    if not interrupts:
+        return None
+    value = getattr(interrupts[0], "value", None)
+    return value.get("type", "approval") if isinstance(value, dict) else "approval"
+
+
+def answer_clarification(thread_id: str, answer: str):
+    """Resume a thread paused at a clarifying question, then plan the trip."""
     if not thread_id:
-        thread_id = f"user_{uuid.uuid4().hex}"
+        raise ValueError("thread_id is required to answer a question.")
+    config = {"configurable": {"thread_id": thread_id}}
+    if _pending_pause(config) != "clarification":
+        raise NoPendingQuestionError(
+            "This request is not waiting for an answer - please start a new request."
+        )
+    result = travel_graph.invoke(
+        Command(resume={"answer": answer.strip()}),
+        config=config,
+    )
+    return _serialize_result(result, thread_id)
+
+
+def run_travel_agent(user_input: str):
+    """Start a new travel-planning run and pause at human approval."""
+    # Every new request gets its own thread. Reusing a thread would keep
+    # appending to the checkpointed message history forever.
+    thread_id = f"user_{uuid.uuid4().hex}"
 
     config = {"configurable": {"thread_id": thread_id}}
 
@@ -815,6 +1849,8 @@ def run_travel_agent(user_input: str, thread_id: str | None = None):
             "approved": False,
             "human_feedback": "",
             "final_response": "",
+            "clarification_question": "",
+            "clarification_rounds": 0,
             "llm_calls": 0,
         },
         config=config,
@@ -833,6 +1869,15 @@ def resume_travel_agent(
         raise ValueError("thread_id is required to resume a travel plan.")
 
     config = {"configurable": {"thread_id": thread_id}}
+
+    # Resuming a thread with no pending interrupt silently returns the old
+    # result, so reject it explicitly (e.g. double-clicked Approve).
+    if _pending_pause(config) != "approval":
+        raise NoPendingApprovalError(
+            "This travel plan is not waiting for approval. "
+            "It may already be finalized - please start a new request."
+        )
+
     result = travel_graph.invoke(
         Command(
             resume={

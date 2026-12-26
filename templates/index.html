@@ -92,6 +92,27 @@
       </div>
     </section>
 
+    <section id="clarifySection" class="approval-section hidden">
+      <div class="approval-icon">❓</div>
+      <div class="approval-content">
+        <span class="eyebrow">A Quick Question</span>
+        <h2>We Need a Few More Details</h2>
+        <p id="clarifyQuestion"></p>
+
+        <textarea
+          id="clarifyAnswer"
+          class="feedback-input"
+          placeholder="For example: from Chennai to Tokyo, 7 days in April, budget 1.5 lakh INR"
+        ></textarea>
+
+        <div class="approval-actions">
+          <button id="clarifyBtn" class="approve-btn" onclick="submitClarification()">
+            Send Details
+          </button>
+        </div>
+      </div>
+    </section>
+
     <section id="approvalSection" class="approval-section hidden">
       <div class="approval-icon">👤</div>
       <div class="approval-content">
@@ -125,7 +146,8 @@
     Built with FastAPI, LangGraph, Groq, PostgreSQL, Tavily, AviationStack and MCP
   </footer>
 
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
   <script src="/static/script.js"></script>
 </body>

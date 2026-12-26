@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -15,6 +15,11 @@ COPY requirements.txt .
 
 RUN pip install --no-cache-dir --upgrade pip
 RUN pip install --no-cache-dir -r requirements.txt
+
+# uv/uvx launches the AviationStack MCP server, which requires Python 3.13.
+# Install it at build time so the first flight request does not download it.
+RUN pip install --no-cache-dir uv \
+    && uv python install 3.13
 
 COPY . .
 

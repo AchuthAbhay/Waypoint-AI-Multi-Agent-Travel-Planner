@@ -1,11 +1,17 @@
-let currentThreadId = localStorage.getItem("travel_thread_id") || null;
+// The thread id only lives for one dispatch (draft -> review -> final).
+// Each new request starts a fresh thread on the server.
+let currentThreadId = null;
 let latestAnswerMarkdown = "";
 let waitingForApproval = false;
+let waitingForClarification = false;
+let isBusy = false;
+localStorage.removeItem("travel_thread_id");
 
 const AGENT_LABELS = {
   flight_agent: "Flight Agent",
   hotel_agent: "Hotel Agent",
   weather_agent: "Weather Agent",
+  facts_agent: "Visa & Currency Agent",
   budget_agent: "Budget Agent",
   itinerary_agent: "Itinerary Agent"
 };
@@ -21,9 +27,11 @@ function setLoading(isLoading, mode = "draft") {
   const approveBtn = document.getElementById("approveBtn");
   const reviseBtn = document.getElementById("reviseBtn");
 
+  isBusy = isLoading;
   sendBtn.disabled = isLoading;
   approveBtn.disabled = isLoading;
   reviseBtn.disabled = isLoading;
+  document.getElementById("clarifyBtn").disabled = isLoading;
 
   if (isLoading && mode === "draft") {
     btnText.textContent = "Transmitting...";
@@ -48,8 +56,10 @@ function hideError() {
 }
 
 function renderMarkdown(element, markdown) {
-  if (typeof marked !== "undefined") {
-    element.innerHTML = marked.parse(markdown || "");
+  // LLM output can include text scraped from the web, so the generated HTML
+  // is sanitized before insertion. Without DOMPurify, fall back to plain text.
+  if (typeof marked !== "undefined" && typeof DOMPurify !== "undefined") {
+    element.innerHTML = DOMPurify.sanitize(marked.parse(markdown || ""));
   } else {
     element.innerText = markdown || "";
   }
@@ -110,6 +120,98 @@ function showApproval(data) {
   section.classList.remove("hidden");
 }
 
+function showClarification(data) {
+  waitingForClarification = true;
+  document.getElementById("clarifyQuestion").textContent =
+    data.clarification_question || data.answer || "Could you share a few more details?";
+  document.getElementById("resultSection").classList.add("hidden");
+  const section = document.getElementById("clarifySection");
+  section.classList.remove("hidden");
+  section.scrollIntoView({ behavior: "smooth", block: "center" });
+  document.getElementById("clarifyAnswer").focus();
+}
+
+function hideClarification() {
+  waitingForClarification = false;
+  document.getElementById("clarifySection").classList.add("hidden");
+  document.getElementById("clarifyAnswer").value = "";
+}
+
+// One place that decides what to show for any server response:
+// a clarifying question, a draft to review, or the final plan.
+function handleWorkflowResponse(data) {
+  currentThreadId = data.thread_id;
+  showWorkflow(data);
+
+  if (data.requires_clarification) {
+    hideApproval();
+    showClarification(data);
+    return;
+  }
+
+  hideClarification();
+  if (data.requires_approval) {
+    document.getElementById("approvalFeedback").value = "";
+    showResult(data.itinerary || data.answer, data.thread_id, true);
+    showApproval(data);
+  } else {
+    hideApproval();
+    showResult(data.answer, data.thread_id, false);
+  }
+}
+
+async function submitClarification() {
+  if (isBusy) {
+    return;
+  }
+
+  hideError();
+
+  if (!currentThreadId || !waitingForClarification) {
+    showError("There is no question waiting for an answer.");
+    return;
+  }
+
+  const answerInput = document.getElementById("clarifyAnswer");
+  const answer = answerInput.value.trim();
+
+  if (!answer) {
+    showError("Type your answer before sending.");
+    answerInput.focus();
+    return;
+  }
+
+  setLoading(true, "draft");
+
+  try {
+    const response = await fetch("/api/travel/clarify", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        thread_id: currentThreadId,
+        answer: answer
+      })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok || !data.success) {
+      throw new Error(data.error || "Could not continue the travel request.");
+    }
+
+    handleWorkflowResponse(data);
+  } catch (error) {
+    showError(error.message);
+    if (/not waiting for an answer/i.test(error.message)) {
+      hideClarification();
+    }
+  } finally {
+    setLoading(false, "draft");
+  }
+}
+
 function hideApproval() {
   waitingForApproval = false;
   document.getElementById("approvalSection").classList.add("hidden");
@@ -117,6 +219,10 @@ function hideApproval() {
 }
 
 async function sendMessage() {
+  if (isBusy) {
+    return;
+  }
+
   hideError();
 
   if (waitingForApproval) {
@@ -132,6 +238,8 @@ async function sendMessage() {
     return;
   }
 
+  // A new dispatch replaces an unanswered clarifying question.
+  hideClarification();
   setLoading(true, "draft");
 
   try {
@@ -141,8 +249,7 @@ async function sendMessage() {
         "Content-Type": "application/json"
       },
       body: JSON.stringify({
-        message: message,
-        thread_id: currentThreadId
+        message: message
       })
     });
 
@@ -152,18 +259,7 @@ async function sendMessage() {
       throw new Error(data.error || "Something went wrong.");
     }
 
-    currentThreadId = data.thread_id;
-    localStorage.setItem("travel_thread_id", currentThreadId);
-
-    showWorkflow(data);
-
-    if (data.requires_approval) {
-      showResult(data.itinerary || data.answer, data.thread_id, true);
-      showApproval(data);
-    } else {
-      hideApproval();
-      showResult(data.answer, data.thread_id, false);
-    }
+    handleWorkflowResponse(data);
   } catch (error) {
     showError(error.message);
   } finally {
@@ -172,6 +268,10 @@ async function sendMessage() {
 }
 
 async function submitApproval(approved) {
+  if (isBusy) {
+    return;
+  }
+
   hideError();
 
   if (!currentThreadId || !waitingForApproval) {
@@ -209,11 +309,13 @@ async function submitApproval(approved) {
       throw new Error(data.error || "Could not resume the travel workflow.");
     }
 
-    showWorkflow(data);
-    hideApproval();
-    showResult(data.answer, data.thread_id, false);
+    // A revision comes back as a new draft for another review.
+    handleWorkflowResponse(data);
   } catch (error) {
     showError(error.message);
+    if (/not waiting for approval/i.test(error.message)) {
+      hideApproval();
+    }
   } finally {
     setLoading(false, "approval");
   }
@@ -294,6 +396,14 @@ function downloadPDF() {
 
 document.addEventListener("keydown", function(event) {
   if (event.ctrlKey && event.key === "Enter") {
+    if (event.target && event.target.id === "approvalFeedback") {
+      submitApproval(false);
+      return;
+    }
+    if (event.target && event.target.id === "clarifyAnswer") {
+      submitClarification();
+      return;
+    }
     sendMessage();
   }
 });

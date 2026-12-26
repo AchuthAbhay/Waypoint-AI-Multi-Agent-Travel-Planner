@@ -5,3 +5,12 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+# Secrets - pass these as runtime environment variables instead
+.env
+.env.*
+
+# Not needed in the image
+.git
+__pycache__/
+*.py[oc]
+ss/

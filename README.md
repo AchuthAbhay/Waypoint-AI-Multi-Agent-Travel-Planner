@@ -34,21 +34,23 @@ The main pieces of the repository are:
 
 The graph begins with a supervisor that decides which specialist agents should run and validates the user input through an input guardrail. Requests can be blocked early when they fail validation.
 
+### Clarifying Questions
+
+If a request is too vague to plan (for example "give me all country flight info" or "plan my holiday"), the supervisor pauses and asks the traveller one question covering the missing details (destination, departure city, dates, budget). The answer is added to the request and the supervisor plans again. At most one question is asked per request.
+
 ### Multi-Agent Planning
 
-The system routes work through a specialized sequence:
+The research agents run in parallel, then the plan is assembled:
 
-- flight agent
-- hotel agent
-- weather agent
-- budget agent
-- itinerary agent
-- human approval
-- final response synthesis
+1. In parallel: flight agent, hotel agent, weather agent, and visa & currency (facts) agent
+2. Budget agent (uses the flight, hotel and facts results)
+3. Itinerary agent
+4. Human approval
+5. Final response synthesis
 
 ### Human-in-the-Loop
 
-The itinerary is reviewed by a human before the final response is generated. The reviewer can approve the draft or send revision feedback back to the graph so the final response can incorporate that feedback.
+The itinerary is reviewed by a human before the final response is generated. The reviewer can approve the draft or send revision feedback. A revision planner then decides which agents to re-run (in parallel) and the revised draft goes back for review.
 
 ### FastAPI + Static Frontend
 

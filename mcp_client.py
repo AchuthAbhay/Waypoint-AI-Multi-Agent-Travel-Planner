@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import sys
@@ -25,11 +26,19 @@ TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 # Support both environment-variable names.
 AVIATION_STACK_API_KEY = (
     os.getenv("AVIATION_STACK_API_KEY")
-    or os.getenv("AVIATION_STACK_API_KEY")
+    or os.getenv("AVIATIONSTACK_API_KEY")
 )
 
 OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+# Accept GROQ_API_KEY, or the first of GROQ_API_KEY_1, GROQ_API_KEY_2, ...
+GROQ_API_KEY = os.getenv("GROQ_API_KEY") or next(
+    (
+        os.environ[f"GROQ_API_KEY_{i}"]
+        for i in range(1, 10)
+        if os.getenv(f"GROQ_API_KEY_{i}")
+    ),
+    None,
+)
 
 
 
@@ -67,9 +76,14 @@ def _subprocess_env(**updates: str | None) -> dict[str, str]:
 # LLM
 # =========================================================
 
+# Destination extraction is a tiny task: use the small model so it does not
+# spend the main model's tokens-per-minute budget.
 llm = ChatGroq(
-    model="openai/gpt-oss-120b",
+    model="openai/gpt-oss-20b",
     api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
+    max_retries=6,
+    reasoning_effort="low",
+    max_tokens=256,
 )
 
 
@@ -194,6 +208,29 @@ async def _get_server_tool(
     return tool
 
 
+def tool_result_text(result: Any) -> str:
+    """
+    Normalize an MCP tool result to plain text.
+
+    langchain-mcp-adapters returns either a string or a list of
+    content blocks such as {"type": "text", "text": "..."}.
+    """
+
+    if isinstance(result, str):
+        return result
+
+    if isinstance(result, list):
+        parts = []
+        for block in result:
+            if isinstance(block, dict) and "text" in block:
+                parts.append(str(block["text"]))
+            else:
+                parts.append(str(block))
+        return "\n".join(parts)
+
+    return str(result)
+
+
 # =========================================================
 # MCP connection test
 # =========================================================
@@ -244,11 +281,13 @@ async def tavily_mcp_search(query: str):
         "tavily_search",
     )
 
-    return await search_tool.ainvoke(
+    result = await search_tool.ainvoke(
         {
             "query": query,
         }
     )
+
+    return tool_result_text(result)
 
 
 # =========================================================
@@ -264,9 +303,26 @@ async def aviation_mcp_call(
         tool_name,
     )
 
-    return await aviation_tool.ainvoke(
-        tool_args or {}
+    result = tool_result_text(
+        await aviation_tool.ainvoke(
+            tool_args or {}
+        )
     )
+
+    # aviationstack-mcp catches its own errors and returns them as
+    # JSON text ({"ok": false, "error": ...}) instead of raising.
+    try:
+        parsed = json.loads(result)
+    except ValueError:
+        parsed = None
+
+    if isinstance(parsed, dict) and parsed.get("ok") is False:
+        raise RuntimeError(
+            f"AviationStack {tool_name} failed: "
+            f"{parsed.get('error', 'unknown error')}"
+        )
+
+    return result
 
 
 # =========================================================
@@ -279,11 +335,13 @@ async def weather_mcp_search(city: str):
         "get_current_weather",
     )
 
-    return await weather_tool.ainvoke(
+    result = await weather_tool.ainvoke(
         {
             "city": city,
         }
     )
+
+    return tool_result_text(result)
 
 
 async def forecast_mcp_search(city: str):
@@ -292,11 +350,13 @@ async def forecast_mcp_search(city: str):
         "get_forecast",
     )
 
-    return await forecast_tool.ainvoke(
+    result = await forecast_tool.ainvoke(
         {
             "city": city,
         }
     )
+
+    return tool_result_text(result)
 
 
 # =========================================================
